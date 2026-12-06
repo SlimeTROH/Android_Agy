@@ -57,6 +57,7 @@ type daemon struct {
 	errors         io.Writer
 	desktopCatalog sync.Map
 	desktopModes   sync.Map
+	desktopModels  sync.Map
 	turns          turnOwnership
 }
 

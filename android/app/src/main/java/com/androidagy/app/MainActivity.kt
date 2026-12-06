@@ -58,7 +58,6 @@ class MainActivity : ComponentActivity() {
                     notificationAllowed = allowed,
                     onRequestNotifications = ::requestNotifications,
                     onBackground = ::toggleMonitoring,
-                    onApproval = { policy -> agy.updateSettings { it.copy(approvalPolicy = policy) } },
                     onTheme = { choice -> agy.updateSettings { it.copy(theme = choice) } },
                 )
             }

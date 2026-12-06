@@ -331,6 +331,11 @@ func autoExecutionPolicy(mode string) (string, bool) {
 
 // SendWithAttachmentsAndMode delivers a message with the selected Desktop execution policy.
 func (c *Client) SendWithAttachmentsAndMode(ctx context.Context, id, text string, attachments []protocol.AttachmentRef, mode string) error {
+	return c.SendWithAttachmentsAndOptions(ctx, id, text, attachments, mode, "")
+}
+
+// SendWithAttachmentsAndOptions applies Bridge overrides for the next Desktop turn.
+func (c *Client) SendWithAttachmentsAndOptions(ctx context.Context, id, text string, attachments []protocol.AttachmentRef, mode, modelID string) error {
 	if err := validateID(id); err != nil {
 		return err
 	}
@@ -349,15 +354,20 @@ func (c *Client) SendWithAttachmentsAndMode(ctx context.Context, id, text string
 		InlineData  []byte `json:"inlineData"`
 		DisplayName string `json:"displayName"`
 	}
+	type toolConfig struct {
+		RunCommand struct {
+			AutoCommandConfig struct {
+				AutoExecutionPolicy string `json:"autoExecutionPolicy"`
+			} `json:"autoCommandConfig"`
+		} `json:"runCommand"`
+	}
+	type requestedModel struct {
+		Model json.RawMessage `json:"model"`
+	}
 	type cascadeConfig struct {
 		PlannerConfig struct {
-			ToolConfig struct {
-				RunCommand struct {
-					AutoCommandConfig struct {
-						AutoExecutionPolicy string `json:"autoExecutionPolicy"`
-					} `json:"autoCommandConfig"`
-				} `json:"runCommand"`
-			} `json:"toolConfig"`
+			ToolConfig     *toolConfig     `json:"toolConfig,omitempty"`
+			RequestedModel *requestedModel `json:"requestedModel,omitempty"`
 		} `json:"plannerConfig"`
 	}
 	var media []mediaItem
@@ -379,9 +389,18 @@ func (c *Client) SendWithAttachmentsAndMode(ctx context.Context, id, text string
 		text = ""
 	}
 	var config *cascadeConfig
-	if policy != "" {
+	nativeModel := bytes.TrimSpace(c.describeModel(ctx, modelID).Model)
+	hasNativeModel := len(nativeModel) != 0 && ((nativeModel[0] == '"' && len(nativeModel) > 2) ||
+		nativeModel[0] >= '0' && nativeModel[0] <= '9' || nativeModel[0] == '-')
+	if policy != "" || hasNativeModel {
 		config = new(cascadeConfig)
-		config.PlannerConfig.ToolConfig.RunCommand.AutoCommandConfig.AutoExecutionPolicy = policy
+		if policy != "" {
+			config.PlannerConfig.ToolConfig = new(toolConfig)
+			config.PlannerConfig.ToolConfig.RunCommand.AutoCommandConfig.AutoExecutionPolicy = policy
+		}
+		if hasNativeModel {
+			config.PlannerConfig.RequestedModel = &requestedModel{Model: nativeModel}
+		}
 	}
 	request := struct {
 		ID     string         `json:"cascadeId"`

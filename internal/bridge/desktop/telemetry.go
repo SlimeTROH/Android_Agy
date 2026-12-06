@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"sync"
 	"time"
@@ -135,8 +136,9 @@ type telemetryCache struct {
 }
 
 type modelLimit struct {
-	MaxTokens   int64  `json:"maxTokens"`
-	DisplayName string `json:"displayName"`
+	MaxTokens   int64           `json:"maxTokens"`
+	DisplayName string          `json:"displayName"`
+	Model       json.RawMessage `json:"model"`
 }
 
 func (c *Client) withUsage(ctx context.Context, summary protocol.SessionSummary) protocol.SessionSummary {

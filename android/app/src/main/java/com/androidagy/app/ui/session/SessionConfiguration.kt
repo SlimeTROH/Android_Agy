@@ -24,7 +24,6 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
@@ -81,7 +80,6 @@ internal fun SessionControlsSheet(
     onOpenModelPicker: () -> Unit,
     onSelectEffort: (String) -> Unit,
     onSelectMode: (String) -> Unit,
-    onSelectApproval: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -91,7 +89,6 @@ internal fun SessionControlsSheet(
         ?: "默认模型"
     val efforts = session.availableEfforts.orEmpty().distinct()
     val modes = (session.availableModes ?: listOf("request-review", "default", "auto", "turbo")).distinct()
-    val isAutoApproval = session.approvalPolicy == Wire.AUTO
 
     ModalBottomSheet(onDismissRequest = { if (!busy) onDismiss() }) {
         Column(
@@ -163,27 +160,6 @@ internal fun SessionControlsSheet(
                             )
                         }
                     }
-                }
-            }
-
-            HorizontalDivider(color = colors.outlineVariant, thickness = 0.5.dp)
-
-            // Tool approval policy
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("工具审批策略", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = !isAutoApproval,
-                        enabled = !busy,
-                        onClick = { if (isAutoApproval) onSelectApproval(Wire.ASK) },
-                        label = { Text("弹窗审批") },
-                    )
-                    FilterChip(
-                        selected = isAutoApproval,
-                        enabled = !busy,
-                        onClick = { if (!isAutoApproval) onSelectApproval(Wire.AUTO) },
-                        label = { Text("自动放行") },
-                    )
                 }
             }
         }

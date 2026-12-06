@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -21,11 +22,17 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if os.Getenv("ANDROIDAGY_TEST_BRIDGE_HISTORY_ACP") == "1" && len(os.Args) > 1 && os.Args[1] == "acp" {
+	if os.Getenv("ANDROIDAGY_TEST_BRIDGE_HISTORY_ACP") == "1" && len(os.Args) > 1 && (os.Args[1] == "acp" || os.Args[1] == "models") {
 		if started := os.Getenv("ANDROIDAGY_TEST_BRIDGE_ACP_STARTED"); started != "" {
 			if err := os.WriteFile(started, nil, 0600); err != nil {
 				os.Exit(1)
 			}
+		}
+		if os.Args[1] == "models" {
+			if _, err := io.WriteString(os.Stdout, "model-acp\tACP Model\n"); err != nil {
+				os.Exit(1)
+			}
+			os.Exit(0)
 		}
 		if err := serveHistoryACP(); err != nil {
 			os.Exit(1)
@@ -175,6 +182,147 @@ func TestNativeDesktopSessionReadsAndSendsWithoutACP(t *testing.T) {
 	result, err = d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsGet, SessionID: id})
 	if detail, ok := result.(protocol.SessionDetail); err != nil || !ok || detail.Session.Mode != mode {
 		t.Fatalf("native session lost updated mode: %+v, %v", result, err)
+	}
+	assertACPDidNotStart(t, started)
+}
+
+func TestNativeDesktopSessionUpdatesControlsWithoutACP(t *testing.T) {
+	const id, title, followup = "native-controls", "Renamed from phone", "Follow-up from phone"
+	const extraHighModel = "MODEL_PLACEHOLDER_M402"
+	home := t.TempDir()
+	var metadataUpdated atomic.Bool
+	var sends atomic.Int32
+	client := newDesktopTestClient(t, home, func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case testConversationService + "ListConversations":
+			_, _ = io.WriteString(w, `{"conversations":[]}`)
+		case testConversationService + "GetConversation":
+			name, archived := "Desktop task", false
+			if metadataUpdated.Load() {
+				name, archived = title, true
+			}
+			_, _ = fmt.Fprintf(w, `{"id":%q,"annotations":{"title":%q,"archived":%t}}`, id, name, archived)
+		case testConversationService + "UpdateConversation":
+			var got struct {
+				ID          string `json:"conversationId"`
+				Annotations struct {
+					Title    string
+					Archived bool
+				}
+			}
+			if err := json.NewDecoder(req.Body).Decode(&got); err != nil || got.ID != id || got.Annotations.Title != title || !got.Annotations.Archived {
+				t.Errorf("unexpected Desktop metadata update: %+v, %v", got, err)
+			}
+			metadataUpdated.Store(true)
+			_, _ = fmt.Fprintf(w, `{"id":%q,"annotations":{"title":%q,"archived":true}}`, id, title)
+		case testLanguageService + "GetAvailableModels":
+			_, _ = fmt.Fprintf(w, `{"response":{"models":{
+				"model-low":{"displayName":"Model (Low)"},
+				"model-high":{"displayName":"Model (High)"},
+				"model-xhigh":{"displayName":"Model (Extra High)","model":%q}
+			}}}`, extraHighModel)
+		case testLanguageService + "SendUserCascadeMessage":
+			assertDesktopPrompt(t, req, id, followup, "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER", extraHighModel)
+			sends.Add(1)
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			t.Errorf("unexpected Desktop request: %s", req.URL.Path)
+			http.NotFound(w, req)
+		}
+	})
+	manager, started := newRoutingACPManager(t)
+	d := &daemon{desktop: client, acp: manager, pending: newEventQueue(io.Discard), workspaces: []protocol.WorkspaceInfo{{Path: home}}}
+	name, archived, review := title, true, "request-review"
+	model, high, xhigh := "model-low", "high", "xhigh"
+	auto, ask := protocol.ApprovalAuto, protocol.ApprovalAsk
+	for _, tc := range []struct {
+		name     string
+		input    protocol.SessionUpdate
+		mode     string
+		approval protocol.ApprovalPolicy
+		model    string
+		label    string
+		effort   string
+	}{
+		{name: "combined controls and Hub metadata", input: protocol.SessionUpdate{
+			Title: &name, Archived: &archived, Mode: &review, ApprovalPolicy: &auto, Model: &model, Effort: &high,
+		}, mode: review, approval: ask, model: "model-high", label: "Model (High)", effort: high},
+		{name: "effort only", input: protocol.SessionUpdate{Effort: &xhigh},
+			mode: review, approval: ask, model: "model-xhigh", label: "Model (Extra High)", effort: xhigh},
+		{name: "automatic approval alone", input: protocol.SessionUpdate{ApprovalPolicy: &auto},
+			mode: "turbo", approval: auto, model: "model-xhigh", label: "Model (Extra High)", effort: xhigh},
+		{name: "ask approval alone", input: protocol.SessionUpdate{ApprovalPolicy: &ask},
+			mode: "default", approval: ask, model: "model-xhigh", label: "Model (Extra High)", effort: xhigh},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(got protocol.SessionSummary) {
+				t.Helper()
+				if got.ID != id || got.Engine != protocol.EngineDesktop || got.Title != title || !got.Archived ||
+					got.Mode != tc.mode || got.ApprovalPolicy != tc.approval ||
+					got.Model != tc.model || got.ModelName != tc.label || got.Effort != tc.effort {
+					t.Fatalf("Desktop controls = %+v; want mode %q, approval %q, model %q, effort %q",
+						got, tc.mode, tc.approval, tc.model, tc.effort)
+				}
+			}
+			result, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsUpdate, SessionID: id, Data: protocol.JSON(tc.input)})
+			updated, ok := result.(protocol.SessionSummary)
+			if err != nil || !ok {
+				t.Fatalf("update Desktop controls: %+v, %v", result, err)
+			}
+			check(updated)
+			event, ok := d.pending.pop()
+			if !ok || event.Method != protocol.MethodSessionStatus || event.SessionID != id {
+				t.Fatalf("Desktop update missing from published events: %+v", event)
+			}
+			var published protocol.SessionSummary
+			if err := json.Unmarshal(event.Data, &published); err != nil {
+				t.Fatal(err)
+			}
+			check(published)
+			result, err = d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsGet, SessionID: id})
+			if detail, ok := result.(protocol.SessionDetail); err != nil || !ok {
+				t.Fatalf("read Desktop controls: %+v, %v", result, err)
+			} else {
+				check(detail.Session)
+			}
+			if tc.mode == "turbo" {
+				if _, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsSend, SessionID: id,
+					Data: protocol.JSON(protocol.SessionSend{Text: followup})}); err != nil || sends.Load() != 1 {
+					t.Fatalf("Desktop send with automatic approval: %v; sends=%d", err, sends.Load())
+				}
+			}
+		})
+	}
+	unsupportedMode := "plan"
+	rejected := d.execute(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsUpdate, SessionID: id,
+		Data: protocol.JSON(protocol.SessionUpdate{Mode: &unsupportedMode})})
+	if rejected.Error == nil || rejected.Error.Code != protocol.CodeUnsupported {
+		t.Fatalf("unsupported Desktop mode should be rejected by Desktop: %+v", rejected)
+	}
+	assertACPDidNotStart(t, started)
+}
+
+func TestHealthyDesktopMissingSessionDoesNotDiscoverACP(t *testing.T) {
+	client := newDesktopTestClient(t, t.TempDir(), func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case testConversationService + "ListConversations":
+			_, _ = io.WriteString(w, `{"conversations":[]}`)
+		case testConversationService + "GetConversation":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"code":"not_found"}`)
+		default:
+			t.Errorf("unexpected Desktop request: %s", req.URL.Path)
+			http.NotFound(w, req)
+		}
+	})
+	manager, started := newRoutingACPManager(t)
+	d := &daemon{desktop: client, acp: manager, pending: newEventQueue(io.Discard)}
+	reply := d.execute(t.Context(), protocol.Envelope{
+		Method: protocol.MethodSessionsSend, SessionID: "missing-native",
+		Data: protocol.JSON(protocol.SessionSend{Text: "Follow-up from phone"}),
+	})
+	if reply.Error == nil || reply.Error.Code != protocol.CodeNotFound {
+		t.Fatalf("expected Desktop not-found response: %+v", reply)
 	}
 	assertACPDidNotStart(t, started)
 }

@@ -80,14 +80,12 @@ func (d *daemon) dispatch(ctx context.Context, request protocol.Envelope) (any, 
 	case protocol.MethodSessionsCreate:
 		return d.create(ctx, request)
 	case protocol.MethodModelsList:
-		catalogCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		models, err := d.acp.Models(catalogCtx)
-		cancel()
-		if err != nil {
-			if fallback := d.desktop.Models(ctx); len(fallback) > 0 {
-				return protocol.ModelList{Models: fallback}, nil
-			}
+		if models := d.desktop.Models(ctx); len(models) > 0 {
+			return protocol.ModelList{Models: models}, nil
 		}
+		catalogCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		models, err := d.acp.Models(catalogCtx)
 		return protocol.ModelList{Models: models}, err
 	case protocol.MethodWorkspacesList:
 		return protocol.WorkspaceList{Workspaces: d.workspaces}, nil
@@ -126,12 +124,20 @@ func (d *daemon) create(ctx context.Context, request protocol.Envelope) (protoco
 	if input.Engine != "" && input.Engine != protocol.EngineACP && input.Engine != protocol.EngineDesktop {
 		return protocol.SessionSummary{}, failure(protocol.CodeBadRequest, "unknown engine value")
 	}
-	if input.Engine != protocol.EngineACP && desktop.SupportsMode(input.Mode) && input.Effort == "" &&
-		(input.ApprovalPolicy == "" || input.ApprovalPolicy == protocol.ApprovalAsk) && d.desktop.Health(ctx) == nil {
-		projectID := d.desktopProjectID(ctx, input)
+	if input.ApprovalPolicy != "" && !input.ApprovalPolicy.Valid() {
+		return protocol.SessionSummary{}, failure(protocol.CodeBadRequest, "approvalPolicy must be ask or auto")
+	}
+	if input.Engine != protocol.EngineACP && desktop.SupportsMode(input.Mode) && d.desktop.Health(ctx) == nil {
+		projectID, err := d.desktopProjectID(ctx, input)
+		if err != nil {
+			return protocol.SessionSummary{}, err
+		}
 		if projectID != "" || input.CWD == "" {
 			return d.createDesktop(ctx, input, projectID)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return protocol.SessionSummary{}, err
 	}
 	project := d.selectedProject(ctx, input.ProjectID)
 	if input.CWD == "" && project.Path != "" {
@@ -184,32 +190,75 @@ func (d *daemon) create(ctx context.Context, request protocol.Envelope) (protoco
 	return summary, nil
 }
 
-func (d *daemon) desktopProjectID(ctx context.Context, input protocol.SessionCreate) string {
+func (d *daemon) desktopProjectID(ctx context.Context, input protocol.SessionCreate) (string, error) {
 	// Older ACP workspaces use their normalized absolute path as the project ID.
 	if id := input.ProjectID; id != "" && !strings.HasPrefix(id, "acp:") && !filepath.IsAbs(id) {
-		return id
+		return id, nil
 	}
 	if input.CWD != "" {
-		projects, _ := d.desktop.Projects(ctx)
+		projects, err := d.desktop.Projects(ctx)
+		if err != nil {
+			return "", err
+		}
 		path := protocol.ACPProjectID(input.CWD)
 		for _, project := range projects {
 			if protocol.ACPProjectID(project.Path) == path {
-				return project.ID
+				return project.ID, nil
 			}
 		}
 	}
-	return ""
+	return "", nil
+}
+
+func splitDesktopModel(id string) (family, effort string) {
+	if i := strings.LastIndexByte(id, '-'); i >= 0 {
+		switch suffix := strings.ToLower(id[i+1:]); suffix {
+		case "low", "medium", "high", "xhigh", "max":
+			return id[:i], suffix
+		}
+	}
+	return id, ""
+}
+
+func (d *daemon) resolveDesktopModel(ctx context.Context, modelID, effort string) (protocol.ModelInfo, string) {
+	selected := protocol.ModelInfo{ID: modelID, Engine: protocol.EngineDesktop}
+	if modelID == "" {
+		return selected, ""
+	}
+	family, currentEffort := splitDesktopModel(modelID)
+	requested := modelID
+	if effort != "" {
+		requested = family + "-" + strings.ToLower(effort)
+	}
+	for _, model := range d.desktop.Models(ctx) {
+		if model.ID == requested {
+			_, selectedEffort := splitDesktopModel(model.ID)
+			return model, selectedEffort
+		}
+		if model.ID == modelID {
+			selected = model
+		}
+	}
+	return selected, currentEffort
 }
 
 func (d *daemon) createDesktop(ctx context.Context, input protocol.SessionCreate, projectID string) (protocol.SessionSummary, error) {
+	model, effort := d.resolveDesktopModel(ctx, input.Model, input.Effort)
 	native, err := d.desktop.Create(ctx, protocol.SessionCreate{
-		Title: input.Title, Model: input.Model, ProjectID: projectID, EnvironmentID: input.EnvironmentID,
+		Title: input.Title, Model: model.ID, ProjectID: projectID, EnvironmentID: input.EnvironmentID,
 	})
 	if err != nil {
 		return native, err
 	}
-	if input.Mode != "" {
-		d.desktopModes.Store(native.ID, input.Mode)
+	mode := input.Mode
+	if mode == "" && input.ApprovalPolicy == protocol.ApprovalAuto {
+		mode = "turbo"
+	}
+	if mode != "" {
+		d.desktopModes.Store(native.ID, mode)
+	}
+	if model.ID != "" {
+		d.desktopModels.Store(native.ID, desktopModelOverride{model: model, effort: effort})
 	}
 	native = d.mergeSession(native, protocol.SessionSummary{})
 	d.desktopCatalog.Store(native.ID, native)

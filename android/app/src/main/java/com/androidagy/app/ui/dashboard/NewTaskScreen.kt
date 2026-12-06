@@ -19,7 +19,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -100,7 +99,6 @@ fun NewTaskScreen(
     initialProjectName: String?,
     initialCwd: String?,
     initialProjectId: String?,
-    defaultApprovalPolicy: String,
     loading: Boolean,
     error: String?,
     onBack: () -> Unit,
@@ -117,9 +115,6 @@ fun NewTaskScreen(
     var model by rememberSaveable { mutableStateOf("") }
     var mode by rememberSaveable { mutableStateOf("") }
     var effort by rememberSaveable { mutableStateOf("") }
-    var approval by rememberSaveable(defaultApprovalPolicy) {
-        mutableStateOf(if (defaultApprovalPolicy == "auto") "auto" else "ask")
-    }
     var prompt by rememberSaveable { mutableStateOf("") }
     var paletteOpen by rememberSaveable { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
@@ -161,7 +156,7 @@ fun NewTaskScreen(
         if (!canCreate || submitting) return
         val request = SessionCreate(
             engine = null, title = title.optional(), cwd = cwd, model = model.optional(),
-            projectId = selected?.projectId, mode = mode.optional(), effort = effort.optional(), approvalPolicy = approval,
+            projectId = selected?.projectId, mode = mode.optional(), effort = effort.optional(), approvalPolicy = null,
         )
         submitting = true
         scope.launch {
@@ -226,13 +221,6 @@ fun NewTaskScreen(
                     TaskPicker("模型", model, modelOptions, !submitting) { model = it }
                     TaskPicker("思考强度", effort, effortOptions, !submitting) { effort = it }
                     TaskPicker("执行模式", mode, modeOptions, !submitting) { mode = it }
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("工具审批策略", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(approval == "ask", { approval = "ask" }, { Text("弹窗审批") }, enabled = !submitting)
-                            FilterChip(approval == "auto", { approval = "auto" }, { Text("自动放行") }, enabled = !submitting)
-                        }
-                    }
                 }
             }
             Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {

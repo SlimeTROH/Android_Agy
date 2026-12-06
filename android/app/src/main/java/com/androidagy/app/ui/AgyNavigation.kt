@@ -65,7 +65,6 @@ fun AgyNavigation(
     notificationAllowed: Boolean,
     onRequestNotifications: () -> Unit,
     onBackground: (Boolean) -> Unit,
-    onApproval: (String) -> Unit,
     onTheme: (ThemeChoice) -> Unit,
 ) {
     val state by repository.state.collectAsStateWithLifecycle()
@@ -175,7 +174,6 @@ fun AgyNavigation(
                     refreshing = actions[DASHBOARD] == true,
                     error = errors[DASHBOARD] ?: active?.error,
                     backgroundEnabled = settings.backgroundEnabled,
-                    defaultApprovalPolicy = settings.approvalPolicy,
                     theme = settings.theme,
                     notificationAllowed = notificationAllowed,
                     diagnosticMessage = errors[SETTINGS] ?: diagnosticMessage ?: active?.error,
@@ -214,7 +212,6 @@ fun AgyNavigation(
                         activeId?.let { id -> operation(DASHBOARD, "删除会话失败") { repository.deleteSession(id, sessionId) } }
                     },
                     onBackground = onBackground,
-                    onApproval = onApproval,
                     onTheme = onTheme,
                     onRequestNotifications = onRequestNotifications,
                     onRefreshDiagnostics = activeId?.let { id ->
@@ -310,7 +307,6 @@ fun AgyNavigation(
                     initialProjectName = arguments.getString("name"),
                     initialCwd = arguments.getString("cwd"),
                     initialProjectId = arguments.getString("projectId"),
-                    defaultApprovalPolicy = settings.approvalPolicy,
                     loading = loading,
                     online = targetOnline,
                     error = errors[NEW_TASK] ?: loadError ?: if (!targetOnline) "主机离线，连接后可创建任务" else null,
@@ -343,7 +339,6 @@ fun AgyNavigation(
                     host = hostStatus,
                     online = online,
                     backgroundEnabled = settings.backgroundEnabled,
-                    defaultApprovalPolicy = settings.approvalPolicy,
                     theme = settings.theme,
                     notificationAllowed = notificationAllowed,
                     onBack = { nav.popBackStack() },
@@ -357,7 +352,6 @@ fun AgyNavigation(
                     } },
                     onPair = { nav.navigate(PAIR) },
                     onBackground = onBackground,
-                    onApproval = onApproval,
                     onTheme = onTheme,
                     onRequestNotifications = onRequestNotifications,
                     onRefreshDiagnostics = activeId?.let { id ->

@@ -18,7 +18,6 @@ import kotlinx.coroutines.launch
 
 data class AppSettings(
     val backgroundEnabled: Boolean = false,
-    val approvalPolicy: String = "ask",
     val theme: ThemeChoice = ThemeChoice.System,
 )
 
@@ -41,7 +40,6 @@ class AgyApplication : Application() {
         super.onCreate()
         currentSettings.value = AppSettings(
             backgroundEnabled = preferences.getBoolean("monitor", false),
-            approvalPolicy = if (preferences.getString("approval", "ask") == "auto") "auto" else "ask",
             theme = ThemeChoice.entries.firstOrNull { it.name == preferences.getString("theme", null) }
                 ?: ThemeChoice.System,
         )
@@ -60,7 +58,6 @@ class AgyApplication : Application() {
         currentSettings.value = next
         preferences.edit {
             putBoolean("monitor", next.backgroundEnabled)
-            putString("approval", next.approvalPolicy)
             putString("theme", next.theme.name)
         }
     }

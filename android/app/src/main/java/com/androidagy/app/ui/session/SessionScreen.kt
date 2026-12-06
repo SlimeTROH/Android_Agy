@@ -156,9 +156,7 @@ fun SessionScreen(
     }
 
     fun changeConfig(update: SessionUpdate, closeSheet: Boolean = false) {
-        val approvalOnly = update.approvalPolicy != null && update.model == null && update.effort == null && update.mode == null
-        if (!canAct || configuring) return
-        if (!approvalOnly && (running || loadingConfiguration)) return
+        if (!canAct || configuring || running || loadingConfiguration) return
         configuring = true
         scope.launch {
             val failure = try {
@@ -358,7 +356,6 @@ fun SessionScreen(
                 onOpenModelPicker = { sheet = SessionSheet.MODEL },
                 onSelectEffort = { changeConfig(SessionUpdate(effort = it)) },
                 onSelectMode = { changeConfig(SessionUpdate(mode = it)) },
-                onSelectApproval = { changeConfig(SessionUpdate(approvalPolicy = it)) },
                 onDismiss = { sheet = null },
             )
             SessionSheet.MODEL -> ModelPickerSheet(

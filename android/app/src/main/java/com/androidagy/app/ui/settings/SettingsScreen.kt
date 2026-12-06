@@ -30,7 +30,6 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -87,7 +86,6 @@ fun SettingsScreen(
     host: HostStatus?,
     online: Boolean,
     backgroundEnabled: Boolean,
-    defaultApprovalPolicy: String,
     theme: ThemeChoice,
     notificationAllowed: Boolean,
     onBack: (() -> Unit)?,
@@ -95,7 +93,6 @@ fun SettingsScreen(
     onRemove: (String) -> Unit,
     onPair: () -> Unit,
     onBackground: (Boolean) -> Unit,
-    onApproval: (String) -> Unit,
     onTheme: (ThemeChoice) -> Unit,
     onRequestNotifications: () -> Unit,
     onRefreshDiagnostics: (() -> Unit)? = null,
@@ -136,14 +133,12 @@ fun SettingsScreen(
             host = host,
             online = online,
             backgroundEnabled = backgroundEnabled,
-            defaultApprovalPolicy = defaultApprovalPolicy,
             theme = theme,
             notificationAllowed = notificationAllowed,
             onSwitch = onSwitch,
             onRemove = onRemove,
             onPair = onPair,
             onBackground = onBackground,
-            onApproval = onApproval,
             onTheme = onTheme,
             onRequestNotifications = onRequestNotifications,
             onRefreshDiagnostics = onRefreshDiagnostics,
@@ -161,14 +156,12 @@ fun HostSettingsBody(
     host: HostStatus?,
     online: Boolean,
     backgroundEnabled: Boolean,
-    defaultApprovalPolicy: String,
     theme: ThemeChoice,
     notificationAllowed: Boolean,
     onSwitch: (String) -> Unit,
     onRemove: (String) -> Unit,
     onPair: () -> Unit,
     onBackground: (Boolean) -> Unit,
-    onApproval: (String) -> Unit,
     onTheme: (ThemeChoice) -> Unit,
     onRequestNotifications: () -> Unit,
     onRefreshDiagnostics: (() -> Unit)? = null,
@@ -352,17 +345,6 @@ fun HostSettingsBody(
                     ThemeChoice.entries.forEach { choice ->
                         FilterChip(choice == theme, { onTheme(choice) }, { Text(choice.label) })
                     }
-                }
-            }
-            HorizontalDivider(color = colors.outlineVariant, thickness = 0.5.dp, modifier = Modifier.padding(start = 16.dp))
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Rounded.Security, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(18.dp))
-                    Text("默认审批策略", style = MaterialTheme.typography.titleSmall)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(defaultApprovalPolicy != "auto", { onApproval("ask") }, { Text("弹窗审批") })
-                    FilterChip(defaultApprovalPolicy == "auto", { onApproval("auto") }, { Text("自动放行") })
                 }
             }
             HorizontalDivider(color = colors.outlineVariant, thickness = 0.5.dp, modifier = Modifier.padding(start = 16.dp))
