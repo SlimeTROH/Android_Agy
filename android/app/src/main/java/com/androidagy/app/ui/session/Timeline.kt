@@ -44,6 +44,12 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
+internal fun TimelineEvent.isVisibleInTimeline(): Boolean = when (type) {
+    Wire.USAGE_UPDATE -> false
+    Wire.STATUS_CHANGE -> !title.isNullOrBlank()
+    else -> true
+}
+
 @Composable
 internal fun TimelineEntry(
     event: TimelineEvent,
@@ -81,7 +87,7 @@ internal fun TimelineEntry(
         }
         Wire.PERMISSION_REQUEST -> TimelineNote("工具审批请求", event, details = event.title)
         Wire.PERMISSION_RESPONSE -> TimelineNote("审批 · ${event.decision.permissionLabel()}", event, details = event.approvalReason())
-        Wire.STATUS_CHANGE -> TimelineNote(event.status.statusLabel(), event, details = event.title)
+        Wire.STATUS_CHANGE -> if (event.isVisibleInTimeline()) TimelineNote(event.status.statusLabel(), event, details = event.title)
         Wire.USAGE_UPDATE -> Unit
         Wire.ERROR -> TimelineNote("错误", event, details = event.bodyText().takeIf(String::isNotBlank), error = true)
         Wire.DONE -> {
@@ -108,7 +114,7 @@ private fun UserMessage(event: TimelineEvent) {
             contentColor = colors.onPrimaryContainer,
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                val text = if (attachments.isEmpty()) event.bodyText() else event.text.orEmpty()
+                val text = (if (attachments.isEmpty()) event.bodyText() else event.text.orEmpty()).cleanUserPrompt()
                 if (text.isNotBlank()) SelectionContainer {
                     Text(text, style = MaterialTheme.typography.bodyLarge)
                 }
@@ -256,6 +262,21 @@ private fun String?.permissionLabel() = when (this) {
 private fun TimelineEvent.approvalReason(): String? {
     val message = (data as? JsonObject)?.string("reason") ?: text
     return message?.takeIf(String::isNotBlank)
+}
+
+private val userPromptMetadata = Regex(
+    """<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>.*?</\1>""",
+    RegexOption.DOT_MATCHES_ALL,
+)
+
+internal fun String.cleanUserPrompt(): String {
+    val open = "<USER_REQUEST>"
+    val start = indexOf(open)
+    val end = lastIndexOf("</USER_REQUEST>")
+    if (start >= 0 && end >= start + open.length) {
+        return substring(start + open.length, end).trim()
+    }
+    return replace(userPromptMetadata, "").trim()
 }
 
 private fun String?.stopReasonLabel(): String? = when (this) {

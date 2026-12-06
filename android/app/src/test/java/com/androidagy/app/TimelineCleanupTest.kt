@@ -1,0 +1,84 @@
+package com.androidagy.app
+
+import com.androidagy.app.data.protocol.TimelineEvent
+import com.androidagy.app.data.protocol.Wire
+import com.androidagy.app.ui.session.cleanUserPrompt
+import com.androidagy.app.ui.session.isVisibleInTimeline
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TimelineCleanupTest {
+    @Test
+    fun extractsUserRequestBeforeTrailingMetadata() {
+        val prompt = """
+            <USER_REQUEST>
+              Please add a regression test.
+            </USER_REQUEST>
+            <ADDITIONAL_METADATA>
+            Workspace: sample
+            </ADDITIONAL_METADATA>
+            <USER_SETTINGS_CHANGE>Mode: plan</USER_SETTINGS_CHANGE>
+        """.trimIndent()
+
+        assertEquals("Please add a regression test.", prompt.cleanUserPrompt())
+    }
+
+    @Test
+    fun extractsUserRequestAfterLeadingMetadata() {
+        val prompt = """
+            <ADDITIONAL_METADATA>Workspace: sample</ADDITIONAL_METADATA>
+            <USER_REQUEST>Explain the change.</USER_REQUEST>
+        """.trimIndent()
+
+        assertEquals("Explain the change.", prompt.cleanUserPrompt())
+    }
+
+    @Test
+    fun removesStandaloneMultilineMetadataBlocks() {
+        val prompt = """
+            <ADDITIONAL_METADATA>
+            Workspace: sample
+            </ADDITIONAL_METADATA>
+            <USER_SETTINGS_CHANGE>
+            Mode: plan
+            </USER_SETTINGS_CHANGE>
+            <SYSTEM_MESSAGE>
+            Internal instructions
+            </SYSTEM_MESSAGE>
+            <CONTEXT_SUMMARY>
+            Earlier conversation
+            </CONTEXT_SUMMARY>
+            Keep this request.
+        """.trimIndent()
+
+        assertEquals("Keep this request.", prompt.cleanUserPrompt())
+    }
+
+    @Test
+    fun keepsPlainUserText() {
+        val prompt = "Summarize these results.\nInclude the test count."
+
+        assertEquals(prompt, prompt.cleanUserPrompt())
+    }
+
+    @Test
+    fun hidesUsageUpdatesAndUntitledStatusChanges() {
+        assertFalse(event(Wire.USAGE_UPDATE, title = "Usage").isVisibleInTimeline())
+        for (title in listOf(null, "", " \n ")) {
+            assertFalse(event(Wire.STATUS_CHANGE, title).isVisibleInTimeline())
+        }
+    }
+
+    @Test
+    fun keepsTitledStatusChangesAndConversationEvents() {
+        assertTrue(event(Wire.STATUS_CHANGE, title = "Waiting for input").isVisibleInTimeline())
+        for (type in listOf(Wire.USER_MESSAGE, Wire.TEXT_DELTA, Wire.DONE)) {
+            assertTrue(event(type).isVisibleInTimeline())
+        }
+    }
+
+    private fun event(type: String, title: String? = null) =
+        TimelineEvent(type = type, sessionId = "session", engine = Wire.ACP, title = title)
+}

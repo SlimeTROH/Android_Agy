@@ -138,6 +138,7 @@ fun SessionScreen(
     val snackbar = remember { SnackbarHostState() }
     val canAct = connected && !busy && !configuring && session != null && session.status != Wire.DELETED
     val running = session?.status == Wire.RUNNING
+    val visibleTimeline = remember(timeline) { timeline.filter { it.isVisibleInTimeline() } }
     val pending = pendingPermissions.firstOrNull { !it.permissionId.isNullOrBlank() }
     var dismissedPermission by rememberSaveable(session?.id) { mutableStateOf<String?>(null) }
     val approvalVisible = pending != null && pending.permissionId != dismissedPermission
@@ -308,9 +309,9 @@ fun SessionScreen(
                 }
             }
             when {
-                timeline.isNotEmpty() -> TimelineList(
+                visibleTimeline.isNotEmpty() -> TimelineList(
                     sessionId = session?.id.orEmpty(),
-                    timeline = timeline,
+                    timeline = visibleTimeline,
                     running = running,
                     modifier = Modifier.weight(1f),
                 ) { openFile(it, false) }
