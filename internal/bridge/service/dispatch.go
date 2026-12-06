@@ -80,7 +80,14 @@ func (d *daemon) dispatch(ctx context.Context, request protocol.Envelope) (any, 
 	case protocol.MethodSessionsCreate:
 		return d.create(ctx, request)
 	case protocol.MethodModelsList:
-		models, err := d.acp.Models(ctx)
+		catalogCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		models, err := d.acp.Models(catalogCtx)
+		cancel()
+		if err != nil {
+			if fallback := d.desktop.Models(ctx); len(fallback) > 0 {
+				return protocol.ModelList{Models: fallback}, nil
+			}
+		}
 		return protocol.ModelList{Models: models}, err
 	case protocol.MethodWorkspacesList:
 		return protocol.WorkspaceList{Workspaces: d.workspaces}, nil

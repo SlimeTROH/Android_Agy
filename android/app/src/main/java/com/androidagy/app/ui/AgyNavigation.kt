@@ -253,6 +253,9 @@ fun AgyNavigation(
                 var models by remember(hostId) { mutableStateOf(emptyList<ModelInfo>()) }
                 var loading by remember(hostId) { mutableStateOf(false) }
                 var loadError by remember(hostId) { mutableStateOf<String?>(null) }
+                LaunchedEffect(hostId) {
+                    errors.remove(NEW_TASK)
+                }
                 LaunchedEffect(hostId, targetOnline) {
                     if (!targetOnline) return@LaunchedEffect
                     loading = true
@@ -374,6 +377,10 @@ fun AgyNavigation(
                             loadingSession = false
                         }
                     }
+                }
+                androidx.compose.runtime.DisposableEffect(hostId, sessionId) {
+                    repository.setActiveSession(hostId, sessionId)
+                    onDispose { repository.setActiveSession(null, null) }
                 }
                 SessionScreen(
                     session = session?.summary,

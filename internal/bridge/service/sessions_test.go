@@ -1,6 +1,9 @@
 package service
 
 import (
+	"bufio"
+	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -10,9 +13,131 @@ import (
 	"testing"
 	"time"
 
+	"github.com/androidagy/androidagy/internal/bridge/acp"
 	"github.com/androidagy/androidagy/internal/bridge/desktop"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
+
+func TestMain(m *testing.M) {
+	if os.Getenv("ANDROIDAGY_TEST_BRIDGE_HISTORY_ACP") == "1" && len(os.Args) > 1 && os.Args[1] == "acp" {
+		if err := serveHistoryACP(); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+const historyFixtureReplay = "untimed ACP replay"
+
+func serveHistoryACP() error {
+	scanner := bufio.NewScanner(os.Stdin)
+	encoder := json.NewEncoder(os.Stdout)
+	for scanner.Scan() {
+		var request struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				SessionID string `json:"sessionId"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+			return err
+		}
+		if request.ID == nil {
+			continue
+		}
+		result := map[string]any{}
+		switch request.Method {
+		case "initialize":
+			result["protocolVersion"] = 1
+		case "session/prompt":
+			result["stopReason"] = "end_turn"
+		case "session/load":
+			if err := encoder.Encode(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": request.Params.SessionID, "update": map[string]any{
+						"sessionUpdate": "user_message_chunk",
+						"content":       map[string]string{"type": "text", "text": historyFixtureReplay},
+					},
+				},
+			}); err != nil {
+				return err
+			}
+		}
+		if err := encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result}); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func TestGetSessionUsesCachedLiveACPWithDesktopHistory(t *testing.T) {
+	const id = "shared-history-fixture"
+	const desktopPrompt = "newest Desktop prompt"
+	const livePrompt = "unflushed live ACP prompt"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	home := t.TempDir()
+	transcript := filepath.Join(home, ".gemini", "antigravity", "brain", id, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	step := protocol.JSON(map[string]any{"type": "USER_INPUT", "content": desktopPrompt, "created_at": time.Now().Add(-time.Minute).UTC()})
+	if err := os.WriteFile(transcript, append(step, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	completed := make(chan struct{}, 1)
+	manager, err := acp.New(acp.Config{
+		Command: executable, AppDataDir: "antigravity", Env: []string{"ANDROIDAGY_TEST_BRIDGE_HISTORY_ACP=1"},
+		Emit: func(event protocol.TimelineEvent) {
+			if event.Type == protocol.EventDone {
+				completed <- struct{}{}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	native := protocol.SessionSummary{ID: id, Engine: protocol.EngineDesktop, CWD: home}
+	if _, err := manager.EnsureLoaded(ctx, id, home, native); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Send(ctx, id, livePrompt); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-completed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	local, err := manager.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{acp: manager, desktop: desktop.New(home)}
+	current := unifiedSession{desktop: native, acp: local}
+	detail, err := d.getSession(ctx, current, 10, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countUserPrompt(detail.History, desktopPrompt) != 1 || countUserPrompt(detail.History, livePrompt) != 1 ||
+		countUserPrompt(detail.History, historyFixtureReplay) != 0 {
+		t.Fatalf("getSession lost native or live history: %+v", detail.History)
+	}
+	if err := os.Remove(transcript); err != nil {
+		t.Fatal(err)
+	}
+	detail, err = d.getSession(ctx, current, 10, false)
+	if err != nil || countUserPrompt(detail.History, historyFixtureReplay) != 1 {
+		t.Fatalf("getSession did not load ACP replay without a Desktop transcript: %+v, %v", detail.History, err)
+	}
+}
 
 func TestUnifiedCatalogPreservesNativeMetadataAndLiveACP(t *testing.T) {
 	root := t.TempDir()

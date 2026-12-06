@@ -54,6 +54,10 @@ type Manager struct {
 	discoveryMu  sync.Mutex
 	discoveredAt time.Time
 	discovered   []protocol.SessionSummary
+
+	modelsMu       sync.Mutex
+	modelsCachedAt time.Time
+	models         []protocol.ModelInfo
 }
 
 type storedSession struct {

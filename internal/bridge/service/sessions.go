@@ -240,11 +240,13 @@ func (d *daemon) getSession(ctx context.Context, current unifiedSession, limit i
 		return protocol.SessionDetail{}, err
 	}
 	acpHistory := d.acp.CachedHistory(summary.ID, limit)
-	if !desktopRunning && !d.acp.IsRunning(summary.ID) && d.acp.IsLoaded(summary.ID) {
+	// Prefer the native transcript plus cached ACP turns. Loading a replay
+	// replaces that cache with untimed events, including unflushed live turns.
+	if len(desktopHistory) == 0 && !desktopRunning && !d.acp.IsRunning(summary.ID) && d.acp.IsLoaded(summary.ID) {
 		loadedHistory, err := d.acp.History(ctx, summary.ID, limit)
 		if err == nil {
 			acpHistory = loadedHistory
-		} else if len(desktopHistory) == 0 && len(acpHistory) == 0 {
+		} else if len(acpHistory) == 0 {
 			return protocol.SessionDetail{}, err
 		}
 	}

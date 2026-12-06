@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -207,8 +208,33 @@ func (c *Client) ModelWindow(ctx context.Context, model string) int64 {
 }
 
 func (c *Client) describeModel(ctx context.Context, model string) modelLimit {
-	if model == "" || ctx.Err() != nil {
+	if model == "" {
 		return modelLimit{}
+	}
+	return c.modelCatalog(ctx)[model]
+}
+
+// Models lists the IDs and display names reported by Antigravity Desktop.
+func (c *Client) Models(ctx context.Context) []protocol.ModelInfo {
+	catalog := c.modelCatalog(ctx)
+	models := make([]protocol.ModelInfo, 0, len(catalog))
+	for id, model := range catalog {
+		if id == "" {
+			continue
+		}
+		name := model.DisplayName
+		if name == "" {
+			name = id
+		}
+		models = append(models, protocol.ModelInfo{ID: id, Name: name, Engine: protocol.EngineDesktop})
+	}
+	sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
+	return models
+}
+
+func (c *Client) modelCatalog(ctx context.Context) map[string]modelLimit {
+	if ctx.Err() != nil {
+		return nil
 	}
 	cache := &c.telemetry
 	cache.modelsMu.Lock()
@@ -227,7 +253,7 @@ func (c *Client) describeModel(ctx context.Context, model string) modelLimit {
 		}
 		cache.checked = time.Now()
 	}
-	return cache.models[model]
+	return cache.models
 }
 
 // Quota returns the installed Desktop account's reported quota buckets.

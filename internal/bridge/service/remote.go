@@ -130,11 +130,19 @@ func (host *remoteHost) headers() http.Header {
 	return headers
 }
 
-func (host *remoteHost) run(ctx context.Context) {
+func (host *remoteHost) dialer() websocket.Dialer {
 	dialer := *websocket.DefaultDialer
 	if host.tlsConfig != nil {
 		dialer.TLSClientConfig = relayWebSocketTLSConfig(host.tlsConfig)
 	}
+	if relayShouldBypassProxy(host.socketURL, host.tlsConfig != nil) {
+		dialer.Proxy = nil
+	}
+	return dialer
+}
+
+func (host *remoteHost) run(ctx context.Context) {
+	dialer := host.dialer()
 	backoff := time.Second
 	for ctx.Err() == nil {
 		conn, response, err := dialer.DialContext(ctx, host.socketURL, host.headers())

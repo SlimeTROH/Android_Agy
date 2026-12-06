@@ -113,6 +113,7 @@ class HostRepository(
     private val api = RelayApiClient(transport)
     private val links = ConcurrentHashMap<String, HostLink>()
     @Volatile private var monitoring = false
+    @Volatile private var activeSession: ActiveSession? = null
     private val _state = MutableStateFlow(RepositoryState())
     val state: StateFlow<RepositoryState> = _state.asStateFlow()
     private val _events = MutableSharedFlow<HostEvent>(extraBufferCapacity = 64)
@@ -137,6 +138,10 @@ class HostRepository(
     fun setMonitoringEnabled(enabled: Boolean) {
         monitoring = enabled
         for (link in links.values) link.socket.setEnabled(enabled)
+    }
+
+    fun setActiveSession(hostId: String?, sessionId: String?) {
+        activeSession = if (hostId != null && sessionId != null) ActiveSession(hostId, sessionId) else null
     }
 
     suspend fun pair(relayUrl: String, pairCode: String, deviceName: String, tlsPin: String? = null): HostProfile =
@@ -279,39 +284,40 @@ class HostRepository(
 
     suspend fun loadSession(hostId: String, sessionId: String): SessionDetail = loadSession(link(hostId), sessionId, false)
 
-    private suspend fun loadSession(link: HostLink, sessionId: String, afterGap: Boolean): SessionDetail {
-        link.socket.trackSession(sessionId)
-        val revision = _state.value.hostStates[link.profile.hostId]?.sessions?.get(sessionId)?.revision ?: 0L
-        val detail = link.socket.request<SessionDetail>(Wire.SESSIONS_GET, sessionId,
-            ProtocolJson.encodeToJsonElement(SessionGet(historyLimit = 100)))
-        val known = detail.history.toHashSet()
-        val newest = detail.history.mapNotNull { event -> timestamp(event.timestamp) }.maxOrNull()
-        updateSession(link, sessionId) { current ->
-            val recentStart = current.revision - current.recent.size + 1L
-            val tail = current.recent.filterIndexed { index, event ->
-                if (event in known) return@filterIndexed false
-                val time = timestamp(event.timestamp)
-                when {
-                    detail.history.isEmpty() && !afterGap -> true
-                    newest != null && time != null -> time > newest
-                    else -> recentStart + index > revision
+    private suspend fun loadSession(link: HostLink, sessionId: String, afterGap: Boolean): SessionDetail =
+        link.sessionLoadLocks.computeIfAbsent(sessionId) { Mutex() }.withLock {
+            link.socket.trackSession(sessionId)
+            val revision = _state.value.hostStates[link.profile.hostId]?.sessions?.get(sessionId)?.revision ?: 0L
+            val detail = link.socket.request<SessionDetail>(Wire.SESSIONS_GET, sessionId,
+                ProtocolJson.encodeToJsonElement(SessionGet(historyLimit = 100)))
+            val known = detail.history.toHashSet()
+            val newest = detail.history.mapNotNull { event -> timestamp(event.timestamp) }.maxOrNull()
+            updateSession(link, sessionId) { current ->
+                val recentStart = current.revision - current.recent.size + 1L
+                val tail = current.recent.filterIndexed { index, event ->
+                    if (event in known) return@filterIndexed false
+                    val time = timestamp(event.timestamp)
+                    when {
+                        detail.history.isEmpty() && !afterGap -> true
+                        newest != null && time != null -> time > newest
+                        else -> recentStart + index > revision
+                    }
                 }
+                val rebuilt = TimelineCoalescer.reduce(detail.history + tail)
+                val summary = preferLatest(current.summary, detail.session)
+                val responded = detail.history.filter { it.type == Wire.PERMISSION_RESPONSE }.map(TimelineEvent::permissionId).toSet()
+                val pending = when {
+                    summary.status != Wire.RUNNING -> emptyList()
+                    afterGap -> rebuilt.pending
+                    else -> (rebuilt.pending + current.pending.filterNot { it.permissionId in responded })
+                        .distinctBy(TimelineEvent::permissionId)
+                }
+                current.withSummary(summary).copy(timeline = rebuilt.timeline, pending = pending,
+                    historyTruncated = detail.historyTruncated)
             }
-            val rebuilt = TimelineCoalescer.reduce(detail.history + tail)
-            val summary = preferLatest(current.summary, detail.session)
-            val responded = detail.history.filter { it.type == Wire.PERMISSION_RESPONSE }.map(TimelineEvent::permissionId).toSet()
-            val pending = when {
-                summary.status != Wire.RUNNING -> emptyList()
-                afterGap -> rebuilt.pending
-                else -> (rebuilt.pending + current.pending.filterNot { it.permissionId in responded })
-                    .distinctBy(TimelineEvent::permissionId)
-            }
-            current.withSummary(summary).copy(timeline = rebuilt.timeline, pending = pending,
-                historyTruncated = detail.historyTruncated)
+            link.warmed.add(sessionId)
+            detail
         }
-        link.warmed.add(sessionId)
-        return detail
-    }
 
     suspend fun listModels(hostId: String) = link(hostId).socket.request<ModelList>(Wire.MODELS_LIST).models
 
@@ -428,10 +434,7 @@ class HostRepository(
         link.jobs += scope.launch {
             socket.status.collectLatest { status ->
                 updateHost(link) { it.copy(socketState = status.state, error = status.detail) }
-                if (status.state == SocketState.CONNECTED) attempt(link) {
-                    refresh(link)
-                    recoverGaps(link)
-                }
+                if (status.state == SocketState.CONNECTED) syncConnectedHost(link)
             }
         }
         link.jobs += scope.launch {
@@ -448,6 +451,19 @@ class HostRepository(
             }
         }
         socket.setEnabled(monitoring)
+    }
+
+    private suspend fun syncConnectedHost(link: HostLink) {
+        attempt(link) { refresh(link) }
+        attempt(link) { recoverGaps(link) }
+        val active = activeSession ?: return
+        val hostId = link.profile.hostId
+        if (active.hostId == hostId && links[hostId] === link &&
+            link.socket.status.value.state == SocketState.CONNECTED &&
+            _state.value.hostStates[hostId]?.info?.online != false
+        ) {
+            attempt(link) { loadSession(link, active.sessionId, false) }
+        }
     }
 
     private suspend fun recoverGaps(link: HostLink) {
@@ -475,7 +491,7 @@ class HostRepository(
                 val wasOnline = _state.value.hostStates[link.profile.hostId]?.info?.online == true
                 updateHost(link) { it.copy(info = presence) }
                 if (presence.online && !wasOnline && link.socket.status.value.state == SocketState.CONNECTED) {
-                    scope.launch { attempt(link) { refresh(link); recoverGaps(link) } }
+                    scope.launch { syncConnectedHost(link) }
                 }
             }
             Wire.SESSION_STATUS -> {
@@ -529,11 +545,14 @@ class HostRepository(
             host.copy(sessions = host.sessions + (sessionId to change(current)))
         }
 
+    private data class ActiveSession(val hostId: String, val sessionId: String)
+
     private class HostLink(val profile: HostProfile, val socket: RelaySocketManager, val api: RelayApiClient) {
         val jobs = mutableListOf<Job>()
         val gaps = ConcurrentHashMap.newKeySet<String>()
         val warmed = ConcurrentHashMap.newKeySet<String>()
         val gapMutex = Mutex()
+        val sessionLoadLocks = ConcurrentHashMap<String, Mutex>()
 
         fun close() {
             for (job in jobs) job.cancel()

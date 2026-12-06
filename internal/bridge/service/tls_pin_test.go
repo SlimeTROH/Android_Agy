@@ -38,6 +38,37 @@ func TestRelayTLSPinValidation(t *testing.T) {
 	}
 }
 
+func TestRelayProxyPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, address string
+		pinned        bool
+		bypass        bool
+	}{
+		{name: "unpinned public IPv4", address: "https://203.0.113.42", bypass: true},
+		{name: "unpinned IPv6", address: "https://[2001:db8::42]:8787", bypass: true},
+		{name: "cleartext LAN IPv4", address: "http://192.168.1.42:8787", bypass: true},
+		{name: "pinned domain", address: "https://relay.example.com", pinned: true, bypass: true},
+		{name: "unpinned domain", address: "https://relay.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var config *tls.Config
+			if tc.pinned {
+				config = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+			transport := pinnedRelayTransport(config, tc.address)
+			defer transport.CloseIdleConnections()
+			if (transport.Proxy == nil) != tc.bypass {
+				t.Fatalf("REST bypass = %t, want %t", transport.Proxy == nil, tc.bypass)
+			}
+			host := remoteHost{tlsConfig: config, socketURL: "ws" + strings.TrimPrefix(tc.address, "http") + "/ws/host"}
+			dialer := host.dialer()
+			if (dialer.Proxy == nil) != tc.bypass {
+				t.Fatalf("WebSocket bypass = %t, want %t", dialer.Proxy == nil, tc.bypass)
+			}
+		})
+	}
+}
+
 func TestRelayTLSPinHTTPSAndWSS(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -81,7 +112,7 @@ func TestRelayTLSPinHTTPSAndWSS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			transport := pinnedRelayTransport(config)
+			transport := pinnedRelayTransport(config, server.URL)
 			defer transport.CloseIdleConnections()
 			client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
 			resp, err := client.Get(server.URL)
@@ -99,8 +130,8 @@ func TestRelayTLSPinHTTPSAndWSS(t *testing.T) {
 			if transport.TLSClientConfig == config || len(config.NextProtos) != 0 {
 				t.Fatalf("HTTPS transport shared or changed the input TLS config, ALPN %v", config.NextProtos)
 			}
-			dialer := *websocket.DefaultDialer
-			dialer.TLSClientConfig = relayWebSocketTLSConfig(config)
+			host := remoteHost{socketURL: socketURL, tlsConfig: config}
+			dialer := host.dialer()
 			dialer.HandshakeTimeout = 3 * time.Second
 			conn, upgrade, err := dialer.Dial(socketURL, nil)
 			if upgrade != nil && upgrade.Body != nil {

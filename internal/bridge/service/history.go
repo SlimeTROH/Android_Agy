@@ -98,9 +98,10 @@ func mergeSessionHistory(native, local []protocol.TimelineEvent, limit int) []pr
 		if match >= 0 {
 			desktop[match].events = mergeMirroredTurn(desktop[match].events, turn.events)
 			lastNative = match - 1
-		} else if turn.prompt != "" || index != 0 || lastNative == len(desktop)-1 {
+		} else if !turn.start.IsZero() && (turn.prompt != "" || index != 0 || lastNative == len(desktop)-1) {
 			// If the ACP window starts partway through an already matched
-			// sequence, its unanchored prefix has no identity of its own.
+			// sequence, its unanchored prefix has no identity of its own. An
+			// untimed replay also cannot be placed after native transcript turns.
 			unmatched = append(unmatched, turn)
 		}
 	}

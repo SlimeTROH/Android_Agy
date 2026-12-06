@@ -27,7 +27,11 @@ type sessionResult struct {
 		} `json:"availableModels"`
 	} `json:"models"`
 	Modes struct {
-		Current string `json:"currentModeId"`
+		Current   string `json:"currentModeId"`
+		Available []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"availableModes"`
 	} `json:"modes"`
 	ConfigOptions []configOption `json:"configOptions"`
 }
@@ -56,6 +60,15 @@ func (option configOption) has(value string) bool {
 	return false
 }
 
+func (result sessionResult) hasLegacyMode(mode string) bool {
+	for _, candidate := range result.Modes.Available {
+		if candidate.ID == mode {
+			return true
+		}
+	}
+	return false
+}
+
 func (result sessionResult) apply(summary *protocol.SessionSummary) {
 	summary.Model = result.Models.Current
 	summary.Mode = result.Modes.Current
@@ -65,6 +78,12 @@ func (result sessionResult) apply(summary *protocol.SessionSummary) {
 		for _, choice := range option.Options {
 			if choice.Value != "" {
 				summary.AvailableModes = append(summary.AvailableModes, choice.Value)
+			}
+		}
+	} else {
+		for _, choice := range result.Modes.Available {
+			if choice.ID != "" {
+				summary.AvailableModes = append(summary.AvailableModes, choice.ID)
 			}
 		}
 	}
@@ -182,7 +201,8 @@ func configure(ctx context.Context, client *rpcClient, session *session, model, 
 		}
 	}
 	if mode != "" {
-		if option, ok := session.options.lookup(modeOption); !ok || !option.has(mode) {
+		option, _ := session.options.lookup(modeOption)
+		if !option.has(mode) && session.options.Modes.Current != mode && !session.options.hasLegacyMode(mode) {
 			return fmt.Errorf("%w: unknown ACP mode %q", ErrInvalidInput, mode)
 		}
 	}
@@ -195,6 +215,12 @@ func configure(ctx context.Context, client *rpcClient, session *session, model, 
 		}
 		current, ok := session.options.lookup(setting.id)
 		if !ok || !current.has(setting.value) {
+			if setting.id == modeOption {
+				if err := setLegacyMode(ctx, client, session, setting.value); err != nil {
+					return err
+				}
+				continue
+			}
 			return fmt.Errorf("%w: unknown ACP %s option %q", ErrInvalidInput, setting.id, setting.value)
 		}
 		if current.CurrentValue == setting.value {
@@ -211,6 +237,30 @@ func configure(ctx context.Context, client *rpcClient, session *session, model, 
 			return fmt.Errorf("ACP set_config_option returned no configOptions for %s", setting.id)
 		}
 		session.options.ConfigOptions = updated.ConfigOptions
+		if setting.id == modeOption {
+			session.options.Modes.Current = setting.value
+		}
+	}
+	return nil
+}
+
+func setLegacyMode(ctx context.Context, client *rpcClient, session *session, mode string) error {
+	if session.options.Modes.Current != mode {
+		if !session.options.hasLegacyMode(mode) {
+			return fmt.Errorf("%w: unknown ACP mode %q", ErrInvalidInput, mode)
+		}
+		params := map[string]string{"sessionId": session.id, "modeId": mode}
+		if err := client.call(ctx, "session/set_mode", params, nil); err != nil {
+			return err
+		}
+		session.options.Modes.Current = mode
+	}
+	// A hybrid response can advertise the active mode only in the legacy list.
+	for i := range session.options.ConfigOptions {
+		if session.options.ConfigOptions[i].ID == modeOption {
+			session.options.ConfigOptions[i].CurrentValue = mode
+			break
+		}
 	}
 	return nil
 }

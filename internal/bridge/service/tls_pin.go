@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -58,10 +59,25 @@ func relayTLSConfig(socketURL, pin string) (*tls.Config, error) {
 	}, nil
 }
 
-func pinnedRelayTransport(config *tls.Config) *http.Transport {
+func relayShouldBypassProxy(rawURL string, pinned bool) bool {
+	if pinned {
+		return true
+	}
+	endpoint, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	_, err = netip.ParseAddr(endpoint.Hostname())
+	return err == nil
+}
+
+func pinnedRelayTransport(config *tls.Config, relayURL string) *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// net/http configures ALPN on its own TLS config when it enables HTTP/2.
 	transport.TLSClientConfig = config.Clone()
+	if relayShouldBypassProxy(relayURL, config != nil) {
+		transport.Proxy = nil
+	}
 	return transport
 }
 

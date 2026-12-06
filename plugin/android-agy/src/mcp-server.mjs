@@ -69,6 +69,9 @@ function buildBridgeSpec() {
 
   const args = ['--pair-port', String(PAIR_PORT), '--state-dir', stateDir];
   const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('ANTIGRAVITY_')) delete env[key];
+  }
   const explicitMode = vps?.mode === 'direct' || vps?.mode === 'relay' ? vps.mode : null;
   const useRelay = explicitMode ? explicitMode === 'relay' && Boolean(vps?.relayWs) : Boolean(vps?.relayWs);
 

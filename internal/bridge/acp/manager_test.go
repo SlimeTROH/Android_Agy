@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,11 +25,101 @@ func TestMain(m *testing.M) {
 			os.Exit(mockACP())
 		case "models":
 			fmt.Fprintln(os.Stderr, "Fetching available models...")
-			fmt.Fprintln(os.Stdout, "mock-model-high\tMock 模型")
+			modelID := os.Getenv("ANDROIDAGY_TEST_MODEL_ID")
+			if modelID == "" {
+				modelID = "mock-model-high"
+			}
+			fmt.Fprintf(os.Stdout, "%s\tMock 模型\n", modelID)
 			os.Exit(0)
 		}
 	}
 	os.Exit(m.Run())
+}
+
+func TestLegacySessionModes(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fixture := range []string{"legacy", "current-only", "hybrid"} {
+		t.Run(fixture, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			manager, err := New(Config{Command: executable,
+				Env: []string{"ANDROIDAGY_TEST_MOCK_ACP=1", "ANDROIDAGY_TEST_ACP_MODES=" + fixture}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer manager.Close()
+
+			mode := "auto"
+			session, err := manager.Create(ctx, protocol.SessionCreate{CWD: t.TempDir(), Mode: mode})
+			if err != nil || session.Mode != mode {
+				t.Fatalf("create with %s: mode=%q, err=%v", mode, session.Mode, err)
+			}
+			var available []string
+			switch fixture {
+			case "legacy":
+				available = []string{"default", "auto"}
+			case "hybrid":
+				available = []string{"default", "plan"}
+			}
+			if !slices.Equal(session.AvailableModes, available) {
+				t.Fatalf("available modes: got %v, want %v", session.AvailableModes, available)
+			}
+			updated, err := manager.Update(ctx, session.ID, protocol.SessionUpdate{Mode: &mode})
+			if err != nil || updated.Mode != mode {
+				t.Fatalf("setting current mode: mode=%q, err=%v", updated.Mode, err)
+			}
+			unknown := "unknown"
+			if _, err := manager.Update(ctx, session.ID, protocol.SessionUpdate{Mode: &unknown}); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("setting unadvertised mode: %v", err)
+			}
+			if fixture == "hybrid" {
+				plan := "plan"
+				updated, err = manager.Update(ctx, session.ID, protocol.SessionUpdate{Mode: &plan})
+				if err != nil || updated.Mode != plan {
+					t.Fatalf("setting config option mode: mode=%q, err=%v", updated.Mode, err)
+				}
+			}
+		})
+	}
+}
+
+func TestModelsCacheRefreshAndStaleFallback(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	manager, err := New(Config{Command: executable, Env: []string{"ANDROIDAGY_TEST_MOCK_ACP=1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	check := func(ctx context.Context, id string) []protocol.ModelInfo {
+		t.Helper()
+		models, err := manager.Models(ctx)
+		if err != nil || len(models) != 1 || models[0].ID != id {
+			t.Fatalf("models: got %v, %v, want %s", models, err, id)
+		}
+		return models
+	}
+	check(ctx, "mock-model-high")[0].ID = "mutated"
+	manager.config.Env = append(manager.config.Env, "ANDROIDAGY_TEST_MODEL_ID=refreshed-model")
+	manager.modelsCachedAt = time.Now().Add(-4 * time.Minute)
+	check(ctx, "mock-model-high")
+	manager.modelsCachedAt = time.Now().Add(-5 * time.Minute)
+	check(ctx, "refreshed-model")
+
+	manager.modelsCachedAt = time.Now().Add(-5 * time.Minute)
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	check(expired, "refreshed-model")
+	manager.config.Command = filepath.Join(t.TempDir(), "missing-cli")
+	check(ctx, "refreshed-model")
 }
 
 func TestSessionsAndPermissions(t *testing.T) {
@@ -501,6 +592,16 @@ func mockACP() int {
 	}
 	options := map[string][]string{"model": {"mock-model"}, "thought_level": {"low", "high"}, "mode": {"default", "plan"}}
 	current := map[string]string{"model": "mock-model", "thought_level": "high", "mode": "default"}
+	modeFixture := os.Getenv("ANDROIDAGY_TEST_ACP_MODES")
+	var legacyModes []map[string]string
+	if modeFixture == "legacy" || modeFixture == "current-only" {
+		delete(options, "mode")
+	}
+	if modeFixture == "current-only" {
+		current["mode"] = "auto"
+	} else if modeFixture != "" {
+		legacyModes = []map[string]string{{"id": "default", "name": "Default"}, {"id": "auto", "name": "Auto"}}
+	}
 	testUsage := os.Getenv("ANDROIDAGY_TEST_ACP_USAGE") == "1"
 	resumeFixture := os.Getenv("ANDROIDAGY_TEST_ACP_RESUME")
 	if resumeFixture != "" && (len(os.Args) < 5 || os.Args[3] != "--app-data-dir" || os.Args[4] != "androidagy-test") {
@@ -520,10 +621,14 @@ func mockACP() int {
 			}
 			settings = append(settings, map[string]any{"id": id, "currentValue": current[id], "options": choices})
 		}
-		return map[string]any{
+		info := map[string]any{
 			"sessionId": sessionID, "configOptions": settings,
 			"models": map[string]any{"availableModels": availableModels},
 		}
+		if modeFixture != "" {
+			info["modes"] = map[string]any{"currentModeId": current["mode"], "availableModes": legacyModes}
+		}
+		return info
 	}
 	var active json.RawMessage
 	expectedOption := ""
@@ -594,12 +699,23 @@ func mockACP() int {
 			if json.Unmarshal(frame.Params, &params) != nil || params["sessionId"] != sessionID {
 				return 13
 			}
+			if params["configId"] == "mode" && !slices.Contains(options["mode"], params["value"]) {
+				return 13
+			}
 			current[params["configId"]] = params["value"]
 			if testUsage && params["configId"] == "model" && current["model"] == "mock-other" {
 				options["thought_level"] = []string{"low", "max"}
 				current["thought_level"] = "low"
 			}
 			result(frame.ID, sessionInfo())
+		case "session/set_mode":
+			var params map[string]string
+			if json.Unmarshal(frame.Params, &params) != nil || params["sessionId"] != sessionID ||
+				params["modeId"] != "auto" || len(legacyModes) == 0 || current["mode"] == "auto" {
+				return 28
+			}
+			current["mode"] = params["modeId"]
+			result(frame.ID, struct{}{})
 		case "session/prompt":
 			var params struct {
 				SessionID string          `json:"sessionId"`

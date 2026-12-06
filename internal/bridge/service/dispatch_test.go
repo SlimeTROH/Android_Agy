@@ -1,28 +1,52 @@
 package service
 
 import (
-	"strings"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/androidagy/androidagy/internal/bridge/acp"
+	"github.com/androidagy/androidagy/internal/bridge/desktop"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
-func TestHistoryFitsFrameBudget(t *testing.T) {
-	summary := protocol.SessionSummary{ID: "session", Engine: protocol.EngineDesktop}
-	largeText := strings.Repeat("x", protocol.MaxFrameBytes*3/4)
-	history := []protocol.TimelineEvent{
-		{Type: protocol.EventTextDelta, Text: largeText},
-		{Type: protocol.EventTextDelta, Text: largeText},
-		{Type: protocol.EventDiff, Data: protocol.JSON(strings.Repeat("x", protocol.MaxFrameBytes))},
+func TestModelsListFallsBackToDesktop(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/product.v1.ConversationService/ListConversations":
+			_, _ = io.WriteString(w, `{"conversations":[]}`)
+		case "/exa.language_server_pb.LanguageServerService/GetAvailableModels":
+			_, _ = io.WriteString(w, `{"response":{"models":{"model-high":{"displayName":"Model (High)"}}}}`)
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+
+	home := t.TempDir()
+	hubDir := filepath.Join(home, ".gemini", "antigravity", "daemon")
+	if err := os.MkdirAll(hubDir, 0700); err != nil {
+		t.Fatal(err)
 	}
-	result := sessionDetail(summary, history)
-	if !result.HistoryTruncated || len(result.History) != 2 {
-		t.Fatalf("expected the two newest entries, got %d with truncated=%t", len(result.History), result.HistoryTruncated)
+	hub := protocol.JSON(map[string]any{
+		"pid": os.Getpid(), "httpPort": server.Listener.Addr().(*net.TCPAddr).Port, "csrfToken": "fixture-csrf",
+	})
+	if err := os.WriteFile(filepath.Join(hubDir, "hub_test.json"), hub, 0600); err != nil {
+		t.Fatal(err)
 	}
-	if result.History[1].Type != protocol.EventError || result.History[1].ErrorCode != protocol.CodePayloadTooLarge {
-		t.Fatal("oversized diff did not produce a bounded error event")
+	manager, err := acp.New(acp.Config{Command: filepath.Join(home, "missing-agy")})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(protocol.JSON(result)) >= protocol.MaxFrameBytes {
-		t.Fatal("session detail exceeds the WebSocket frame budget")
+	defer manager.Close()
+	d := &daemon{acp: manager, desktop: desktop.New(home)}
+	result, err := d.dispatch(t.Context(), protocol.Envelope{Method: protocol.MethodModelsList})
+	want := protocol.ModelInfo{ID: "model-high", Name: "Model (High)", Engine: protocol.EngineDesktop}
+	if list, ok := result.(protocol.ModelList); err != nil || !ok || len(list.Models) != 1 || list.Models[0] != want {
+		t.Fatalf("models.list fallback = %+v, %v; want %+v", result, err, want)
 	}
 }

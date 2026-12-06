@@ -79,12 +79,6 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	var relayTransport http.RoundTripper
-	if tlsConfig != nil {
-		transport := pinnedRelayTransport(tlsConfig)
-		defer transport.CloseIdleConnections()
-		relayTransport = transport
-	}
 	if cfg.Output == nil {
 		cfg.Output = io.Discard
 	}
@@ -138,6 +132,8 @@ func Run(ctx context.Context, cfg Config) error {
 		socketURL = "ws" + strings.TrimPrefix(localURL, "http") + "/ws/host"
 		fmt.Fprintf(cfg.Output, "LAN relay %s\n", publicURL)
 	}
+	relayTransport := pinnedRelayTransport(tlsConfig, restURL)
+	defer relayTransport.CloseIdleConnections()
 	pairListener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cfg.PairPort))
 	if err != nil {
 		return fmt.Errorf("listen for pairing page: %w", err)

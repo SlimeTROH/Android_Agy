@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
@@ -86,7 +88,29 @@ func (m *Manager) command(args ...string) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+const modelsCacheTTL = 5 * time.Minute
+
 func (m *Manager) Models(ctx context.Context) ([]protocol.ModelInfo, error) {
+	m.modelsMu.Lock()
+	defer m.modelsMu.Unlock()
+	if time.Since(m.modelsCachedAt) < modelsCacheTTL {
+		return slices.Clone(m.models), nil
+	}
+	models, err := m.fetchModels(ctx)
+	if err != nil {
+		if len(m.models) > 0 {
+			return slices.Clone(m.models), nil
+		}
+		return nil, err
+	}
+	m.models, m.modelsCachedAt = models, time.Now()
+	return slices.Clone(models), nil
+}
+
+func (m *Manager) fetchModels(ctx context.Context) ([]protocol.ModelInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cmd, err := m.command("models")
 	if err != nil {
 		return nil, err
@@ -110,7 +134,14 @@ func (m *Manager) Models(ctx context.Context) ([]protocol.ModelInfo, error) {
 		<-finished
 		return nil, ctx.Err()
 	}
-	return parseModels(&out)
+	models, err := parseModels(&out)
+	if err != nil {
+		return nil, fmt.Errorf("%w: parse agy models: %v", ErrUnavailable, err)
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("%w: agy models returned no models", ErrUnavailable)
+	}
+	return models, nil
 }
 
 func parseModels(output io.Reader) ([]protocol.ModelInfo, error) {

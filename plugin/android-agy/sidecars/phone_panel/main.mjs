@@ -164,6 +164,10 @@ function loadBridgeLaunchSpec() {
 
   const args = ['--pair-port', String(PAIR_PORT), '--state-dir', stateDir];
   const env = { ...process.env };
+  // Strip sidecar-only ANTIGRAVITY_* vars so agy-bridge & agy acp run cleanly outside sidecar context.
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('ANTIGRAVITY_')) delete env[key];
+  }
   const useRelay = cfg.mode === 'relay' && Boolean(cfg.relayWs);
 
   if (useRelay) {

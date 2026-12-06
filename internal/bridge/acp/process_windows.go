@@ -20,7 +20,10 @@ var thread32Next = kernel32.NewProc("Thread32Next")
 var openThread = kernel32.NewProc("OpenThread")
 var resumeThread = kernel32.NewProc("ResumeThread")
 
-const createSuspended = 0x00000004
+const (
+	createSuspended = 0x00000004
+	createNoWindow  = 0x08000000
+)
 
 type jobBasicLimits struct {
 	perProcessUserTimeLimit int64
@@ -44,7 +47,14 @@ type jobExtendedLimits struct {
 }
 
 func platformCommand(path string, args ...string) (*exec.Cmd, error) {
-	attributes := &syscall.SysProcAttr{HideWindow: true, CreationFlags: createSuspended}
+	attributes := &syscall.SysProcAttr{HideWindow: true, CreationFlags: createSuspended | createNoWindow}
+	shimDir := filepath.Dir(path)
+	if strings.EqualFold(filepath.Base(path), "agy.cmd") && strings.EqualFold(filepath.Base(shimDir), "shim") {
+		native := filepath.Join(shimDir, "..", "bin", "agy.exe")
+		if info, err := os.Stat(native); err == nil && info.Mode().IsRegular() {
+			path = native
+		}
+	}
 	extension := strings.ToLower(filepath.Ext(path))
 	if extension == ".cmd" || extension == ".bat" {
 		if strings.ContainsAny(path, "\"%\r\n") {

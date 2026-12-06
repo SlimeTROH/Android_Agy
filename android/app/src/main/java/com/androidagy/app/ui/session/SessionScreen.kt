@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.Button
@@ -239,6 +240,12 @@ fun SessionScreen(
                     },
                     actions = {
                         if (session != null) {
+                            IconButton(
+                                enabled = connected && !busy,
+                                onClick = onRetry,
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "刷新同步", tint = colors.onSurfaceVariant)
+                            }
                             IconButton(
                                 enabled = connected && session.status != Wire.DELETED,
                                 onClick = { sheet = SessionSheet.FILES },
