@@ -1,0 +1,199 @@
+package desktop
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/androidagy/androidagy/pkg/protocol"
+)
+
+func eventTypes(events []protocol.TimelineEvent) []protocol.EventType {
+	types := make([]protocol.EventType, 0, len(events))
+	for _, event := range events {
+		types = append(types, event.Type)
+	}
+	return types
+}
+
+func assertEventTypes(t *testing.T, events []protocol.TimelineEvent, kinds ...protocol.EventType) {
+	t.Helper()
+	if got := eventTypes(events); !reflect.DeepEqual(got, kinds) {
+		t.Fatalf("event types: got %v, want %v", got, kinds)
+	}
+}
+
+func TestTranscriptNormalizationAndHistory(t *testing.T) {
+	client := New(t.TempDir())
+	path, err := client.transcriptPath("session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T02:40:07Z","content":"你好"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T02:40:08Z","model":"model-one","input_tokens":10,"output_tokens":20,"thinking":"considering","content":"done soon","tool_calls":[{"name":"edit_file","args":{"Path":"main.go","Target":"before","Replacement":"after"}}]}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Completed At: 2026-11-28T02:40:09Z"}`,
+		`{"step_index":3,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"an error"}`,
+		`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"internal system message"}`,
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\r\n")+"\r\n"+`{"type":"USER_INPUT","content":"partial`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	events, err := client.History("session", 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEventTypes(t, events, protocol.EventUserMessage, protocol.EventThoughtDelta, protocol.EventTextDelta,
+		protocol.EventToolCall, protocol.EventDiff, protocol.EventToolUpdate, protocol.EventError)
+	if input := events[0]; input.Text != "你好" || input.StepIndex == nil || *input.StepIndex != 0 || input.Timestamp.IsZero() || input.Source != "USER_EXPLICIT" {
+		t.Errorf("unexpected input event: %+v", input)
+	}
+	if text := events[2]; text.Text != "done soon" || text.Model != "model-one" || *text.InputTokens != 10 || *text.OutputTokens != 20 {
+		t.Errorf("unexpected text event: %+v", text)
+	}
+	if call, diff := events[3], events[4]; call.ToolCallID != "1.0" || diff.ToolCallID != call.ToolCallID || diff.Status != "pending" || string(diff.Data) != `{"newText":"after","oldText":"before","path":"main.go"}` {
+		t.Errorf("unexpected edit events: %+v, %+v", call, diff)
+	}
+	if events[5].Status != "completed" || events[6].Text != "an error" {
+		t.Errorf("unexpected tool and error events: %+v", events[5:])
+	}
+	last, err := client.History("session", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEventTypes(t, last, protocol.EventToolUpdate, protocol.EventError)
+}
+
+func TestMonitorIncrementalUpdatesAndRunStates(t *testing.T) {
+	client := New(t.TempDir())
+	var running atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state := "RUN_STATE_IDLE"
+		if running.Load() {
+			state = "RUN_STATE_RUNNING"
+		}
+		fmt.Fprintf(w, `{"conversations":[%s]}`, desktopConversation("observed", state, `{}`))
+	}))
+	defer server.Close()
+	writeHub(t, client, "hub_monitor.json", server.URL, os.Getpid(), time.Now())
+	path, err := client.transcriptPath("observed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	historical := []byte(`{"step_index":0,"type":"USER_INPUT","content":"history"}` + "\n")
+	newMessage := []byte(`{"step_index":1,"type":"USER_INPUT","content":"你好"}` + "\n")
+	// Split the line in the middle of the three-byte UTF-8 character.
+	cut := strings.Index(string(newMessage), "你") + 1
+	if err := os.WriteFile(path, append(historical, newMessage[:cut]...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var events []protocol.TimelineEvent
+	watcher := monitor{client: client, emit: func(event protocol.TimelineEvent) { events = append(events, event) }, watching: make(map[string]*watchedSession)}
+	ctx := context.Background()
+	watcher.poll(ctx)
+	if len(events) != 0 {
+		t.Fatalf("initial snapshot replayed events: %v", eventTypes(events))
+	}
+	running.Store(true)
+	appendTranscript(t, path, newMessage[cut:])
+	watcher.poll(ctx)
+	assertEventTypes(t, events, protocol.EventStatusChange, protocol.EventUserMessage)
+	if events[0].Status != protocol.StatusRunning || events[1].Text != "你好" {
+		t.Fatalf("unexpected start events: %+v", events)
+	}
+	appendTranscript(t, path, []byte("{bad}\n"+`{"step_index":2,"type":"PLANNER_RESPONSE","content":"final"}`+"\n"))
+	running.Store(false)
+	watcher.poll(ctx)
+	watcher.poll(ctx)
+	assertEventTypes(t, events, protocol.EventStatusChange, protocol.EventUserMessage, protocol.EventError,
+		protocol.EventTextDelta, protocol.EventStatusChange, protocol.EventDone)
+	if events[3].Text != "final" || events[4].Status != protocol.StatusIdle || events[5].Status != protocol.StatusIdle {
+		t.Fatalf("unexpected completion events: %+v", events)
+	}
+	if err := os.WriteFile(path, []byte(`{"step_index":3,"type":"USER_INPUT","content":"after truncation"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	watcher.poll(ctx)
+	if len(events) != 7 || events[6].Type != protocol.EventUserMessage || events[6].Text != "after truncation" {
+		t.Fatalf("unexpected events after truncation: %+v", events)
+	}
+}
+
+func TestMonitorAdvancesPastACPTranscriptWithoutDuplicateEvents(t *testing.T) {
+	client := New(t.TempDir())
+	var running atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state := "RUN_STATE_IDLE"
+		if running.Load() {
+			state = "RUN_STATE_RUNNING"
+		}
+		fmt.Fprintf(w, `{"conversations":[%s]}`, desktopConversation("shared", state, `{}`))
+	}))
+	defer server.Close()
+	writeHub(t, client, "hub_shared.json", server.URL, os.Getpid(), time.Now())
+	path, err := client.transcriptPath("shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var events []protocol.TimelineEvent
+	owned := false
+	watcher := monitor{client: client, watching: make(map[string]*watchedSession),
+		emit:     func(event protocol.TimelineEvent) { events = append(events, event) },
+		suppress: func(id string, _ bool) bool { return id == "shared" && owned },
+	}
+	ctx := context.Background()
+	watcher.poll(ctx)
+	owned = true
+	running.Store(true)
+	appendTranscript(t, path, []byte(`{"type":"USER_INPUT","content":"ACP prompt"}`+"\n"))
+	watcher.poll(ctx)
+	running.Store(false)
+	appendTranscript(t, path, []byte(`{"type":"PLANNER_RESPONSE","content":"ACP rep`))
+	watcher.poll(ctx)
+	if len(events) != 0 {
+		t.Fatalf("Desktop emitted an ACP-owned turn: %+v", events)
+	}
+	owned = false
+	running.Store(true)
+	appendTranscript(t, path, []byte(`ly"}`+"\n"+`{"type":"USER_INPUT","content":"Desktop prompt"}`+"\n"))
+	watcher.poll(ctx)
+	assertEventTypes(t, events, protocol.EventStatusChange, protocol.EventUserMessage)
+	if events[1].Text != "Desktop prompt" {
+		t.Fatalf("unexpected post-handoff event: %+v", events[1])
+	}
+}
+
+func appendTranscript(t *testing.T, path string, data []byte) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := file.Write(data)
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+}

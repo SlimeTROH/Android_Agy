@@ -1,0 +1,16 @@
+/.androidagy/
+/.acp-probe*
+/.work/
+/bin/
+/dist/
+/*.apk
+/android/.gradle/
+/android/.kotlin/
+/android/local.properties
+/android/build/
+/android/app/build/
+/android/keystore/
+/plugin/android-agy/config.json
+/plugin/android-agy/mcp_config.json
+.DS_Store
+Thumbs.db

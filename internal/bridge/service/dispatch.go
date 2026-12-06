@@ -1,0 +1,347 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/androidagy/androidagy/internal/bridge/acp"
+	"github.com/androidagy/androidagy/internal/bridge/desktop"
+	"github.com/androidagy/androidagy/pkg/protocol"
+)
+
+type codedError struct {
+	code string
+	err  error
+}
+
+func (err codedError) Error() string { return err.err.Error() }
+
+func failure(code, message string) error {
+	return codedError{code: code, err: errors.New(message)}
+}
+
+func (d *daemon) execute(ctx context.Context, request protocol.Envelope) protocol.Envelope {
+	result, err := d.dispatch(ctx, request)
+	if err == nil {
+		return request.Reply(result)
+	}
+	code := protocol.CodeInternal
+	var explicit codedError
+	switch {
+	case errors.As(err, &explicit):
+		code = explicit.code
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		code = protocol.CodeTimeout
+	case errors.Is(err, acp.ErrNotFound), errors.Is(err, acp.ErrPermissionNotFound), errors.Is(err, desktop.ErrNotFound):
+		code = protocol.CodeNotFound
+	case errors.Is(err, acp.ErrInvalidInput), errors.Is(err, desktop.ErrInvalidInput):
+		code = protocol.CodeBadRequest
+	case errors.Is(err, acp.ErrUnavailable), errors.Is(err, desktop.ErrUnavailable):
+		code = protocol.CodeUnavailable
+	case errors.Is(err, desktop.ErrUnsupported):
+		code = protocol.CodeUnsupported
+	case errors.Is(err, acp.ErrBusy):
+		code = protocol.CodeBusy
+	}
+	return protocol.Failure(request, code, err.Error())
+}
+
+func payload(request protocol.Envelope, output any) error {
+	if len(request.Data) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(request.Data, output); err != nil {
+		return failure(protocol.CodeBadRequest, fmt.Sprintf("invalid %s payload: %v", request.Method, err))
+	}
+	return nil
+}
+
+func (d *daemon) dispatch(ctx context.Context, request protocol.Envelope) (any, error) {
+	switch request.Method {
+	case protocol.MethodHostStatus:
+		host := d.host
+		host.LastSeen = time.Now().UTC()
+		return protocol.HostStatus{Host: host, Engines: []protocol.EngineStatus{
+			engineStatus(protocol.EngineACP, d.acp.Available()),
+			engineStatus(protocol.EngineDesktop, d.desktop.Health(ctx)),
+		}}, nil
+	case protocol.MethodSessionsList:
+		return d.sessions(ctx), nil
+	case protocol.MethodProjectsList:
+		return d.projects(ctx), nil
+	case protocol.MethodQuotaGet:
+		return d.desktop.Quota(ctx)
+	case protocol.MethodSessionsCreate:
+		return d.create(ctx, request)
+	case protocol.MethodModelsList:
+		models, err := d.acp.Models(ctx)
+		return protocol.ModelList{Models: models}, err
+	case protocol.MethodWorkspacesList:
+		return protocol.WorkspaceList{Workspaces: d.workspaces}, nil
+	case protocol.MethodCommandsList:
+		return d.commandsList(ctx, request)
+	case protocol.MethodFilesList, protocol.MethodFilesDownload:
+		return d.filesCommand(ctx, request)
+	case protocol.MethodSessionsGet, protocol.MethodSessionsWatch, protocol.MethodSessionsSend, protocol.MethodSessionsCancel,
+		protocol.MethodSessionsUpdate, protocol.MethodSessionsDelete, protocol.MethodSessionsSetApproval,
+		protocol.MethodPermissionRespond:
+		if request.SessionID == "" {
+			return nil, failure(protocol.CodeBadRequest, "sessionId is required")
+		}
+		return d.sessionCommand(ctx, request)
+	default:
+		return nil, failure(protocol.CodeMethodNotFound, "unknown bridge method")
+	}
+}
+
+func engineStatus(engine protocol.Engine, err error) protocol.EngineStatus {
+	status := protocol.EngineStatus{Engine: engine, Available: err == nil}
+	if err != nil {
+		status.Detail = err.Error()
+	}
+	return status
+}
+
+func (d *daemon) create(ctx context.Context, request protocol.Envelope) (protocol.SessionSummary, error) {
+	var input protocol.SessionCreate
+	if err := payload(request, &input); err != nil {
+		return protocol.SessionSummary{}, err
+	}
+	if err := validateAttachmentIDs(input.Attachments); err != nil {
+		return protocol.SessionSummary{}, err
+	}
+	if input.Engine != "" && input.Engine != protocol.EngineACP && input.Engine != protocol.EngineDesktop {
+		return protocol.SessionSummary{}, failure(protocol.CodeBadRequest, "unknown engine value")
+	}
+	project := d.selectedProject(ctx, input.ProjectID)
+	if input.CWD == "" && project.Path != "" {
+		input.CWD = project.Path
+	}
+	if input.CWD == "" {
+		input.CWD = d.workspaces[0].Path
+	}
+	if !filepath.IsAbs(input.CWD) {
+		return protocol.SessionSummary{}, failure(protocol.CodeBadRequest, "cwd must be an absolute path on the host")
+	}
+	if info, err := os.Stat(input.CWD); err != nil || !info.IsDir() {
+		return protocol.SessionSummary{}, failure(protocol.CodeBadRequest, "cwd must be an existing directory on the host")
+	}
+	input.Engine = protocol.EngineACP
+	summary, err := d.acp.Create(ctx, input)
+	if err != nil {
+		return summary, err
+	}
+	var native protocol.SessionSummary
+	if present, err := d.desktop.Get(ctx, summary.ID); err == nil {
+		native = present
+		d.desktopCatalog.Store(summary.ID, native)
+		if input.Title != "" && input.Title != native.Title {
+			updated, err := d.desktop.Update(ctx, summary.ID, protocol.SessionUpdate{Title: &input.Title})
+			if err != nil {
+				// The native session already exists. Avoid returning a failed create
+				// that could cause a retry to create a second session.
+				fmt.Fprintf(d.errors, "sync Desktop session title: %v\n", err)
+			} else {
+				native = updated
+				d.desktopCatalog.Store(summary.ID, native)
+			}
+		}
+	}
+	summary = d.mergeSession(native, summary)
+	d.publishSummary(summary)
+	if strings.TrimSpace(input.Prompt) != "" || len(input.Attachments) != 0 {
+		if err := d.send(ctx, unifiedSession{desktop: native, acp: summary}, input.Prompt, input.Attachments); err != nil {
+			summary.InitialPromptError = err.Error()
+		} else {
+			if current, err := d.acp.Get(summary.ID); err == nil {
+				summary = d.mergeSession(native, current)
+			}
+		}
+	}
+	return summary, nil
+}
+
+func (d *daemon) sessionCommand(ctx context.Context, request protocol.Envelope) (any, error) {
+	id := request.SessionID
+	if request.Method == protocol.MethodPermissionRespond {
+		var input protocol.PermissionRespond
+		if err := payload(request, &input); err != nil {
+			return nil, err
+		}
+		if input.PermissionID == "" {
+			return nil, failure(protocol.CodeBadRequest, "permissionId is required")
+		}
+		return struct{}{}, d.acp.Respond(id, input.PermissionID, input.Decision)
+	}
+	current, err := d.lookupSession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	acpRunning := d.acp.IsRunning(id)
+	desktopRunning := current.desktop.Status == protocol.StatusRunning && !acpRunning
+	switch request.Method {
+	case protocol.MethodSessionsGet, protocol.MethodSessionsWatch:
+		var input protocol.SessionGet
+		if err := payload(request, &input); err != nil {
+			return nil, err
+		}
+		if input.HistoryLimit < 0 || input.HistoryLimit > 512 {
+			return nil, failure(protocol.CodeBadRequest, "historyLimit must be between 0 and 512")
+		}
+		if input.HistoryLimit == 0 {
+			input.HistoryLimit = 100
+		}
+		return d.getSession(ctx, current, input.HistoryLimit, desktopRunning)
+	case protocol.MethodSessionsSend:
+		var input protocol.SessionSend
+		if err := payload(request, &input); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(input.Text) == "" && len(input.Attachments) == 0 {
+			return nil, failure(protocol.CodeBadRequest, "text or attachments are required")
+		}
+		if err := validateAttachmentIDs(input.Attachments); err != nil {
+			return nil, err
+		}
+		return struct{}{}, d.send(ctx, current, input.Text, input.Attachments)
+	case protocol.MethodSessionsCancel:
+		if acpRunning || current.desktop.ID == "" {
+			return struct{}{}, d.acp.Cancel(ctx, id)
+		}
+		return struct{}{}, d.desktop.Cancel(ctx, id)
+	case protocol.MethodSessionsUpdate:
+		var input protocol.SessionUpdate
+		if err := payload(request, &input); err != nil {
+			return nil, err
+		}
+		return d.update(ctx, current, input, desktopRunning)
+	case protocol.MethodSessionsDelete:
+		return struct{}{}, d.deleteSession(ctx, current, id, desktopRunning || acpRunning)
+	case protocol.MethodSessionsSetApproval:
+		var input protocol.ApprovalPolicySet
+		if err := payload(request, &input); err != nil {
+			return nil, err
+		}
+		if !input.ApprovalPolicy.Valid() {
+			return nil, failure(protocol.CodeBadRequest, "approvalPolicy must be ask or auto")
+		}
+		return d.update(ctx, current, protocol.SessionUpdate{ApprovalPolicy: &input.ApprovalPolicy}, desktopRunning)
+	default:
+		return nil, failure(protocol.CodeMethodNotFound, "unknown session method")
+	}
+}
+
+func sessionDetail(summary protocol.SessionSummary, history []protocol.TimelineEvent) protocol.SessionDetail {
+	const overhead = 4096
+	remaining := protocol.MaxFrameBytes - len(protocol.JSON(summary)) - overhead
+	start := len(history)
+	for start > 0 {
+		event, encoded := boundedTimeline(history[start-1])
+		cost := len(encoded) + 1
+		if cost > remaining {
+			break
+		}
+		history[start-1] = event
+		remaining -= cost
+		start--
+	}
+	result := protocol.SessionDetail{Session: summary, History: history[start:], HistoryTruncated: start != 0}
+	if result.History == nil {
+		result.History = []protocol.TimelineEvent{}
+	}
+	return result
+}
+
+func (d *daemon) emit(event protocol.TimelineEvent) {
+	var acpStatus protocol.SessionSummary
+	if event.Engine == protocol.EngineACP && event.Type == protocol.EventStatusChange && event.Status != protocol.StatusDeleted {
+		acpStatus, _ = d.acp.Get(event.SessionID)
+		if !acpStatus.UpdatedAt.IsZero() {
+			event.Timestamp = acpStatus.UpdatedAt
+		}
+	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now().UTC()
+	}
+	if event.Engine == protocol.EngineACP && event.Type == protocol.EventDone {
+		d.turns.finish(event.SessionID)
+	}
+	event, encoded := boundedTimeline(event)
+	d.pending.push(protocol.Envelope{
+		Version: protocol.Version, Type: protocol.TypeEvent, Method: protocol.MethodTimelineEvent,
+		HostID: d.host.ID, SessionID: event.SessionID, Data: encoded,
+	})
+	if event.Type == protocol.EventStatusChange && event.Status != protocol.StatusDeleted {
+		if event.Engine == protocol.EngineACP {
+			if acpStatus.ID != "" {
+				d.publishSummary(d.mergeSession(d.cachedDesktop(event.SessionID), acpStatus))
+			}
+		} else {
+			summary := d.cachedDesktop(event.SessionID)
+			summary.ID, summary.Engine, summary.Status, summary.UpdatedAt = event.SessionID, protocol.EngineDesktop, event.Status, event.Timestamp
+			d.publishDesktopSummary(summary)
+		}
+	}
+	if event.Type == protocol.EventDone && event.Usage != nil && event.Engine == protocol.EngineACP {
+		if summary, err := d.acp.Get(event.SessionID); err == nil {
+			d.publishSummary(d.mergeSession(d.cachedDesktop(event.SessionID), summary))
+		}
+	}
+}
+
+func (d *daemon) emitDesktop(event protocol.TimelineEvent) {
+	if !d.desktopSuppressed(event.SessionID) {
+		d.emit(event)
+	}
+}
+
+func (d *daemon) publishDesktopSummary(update protocol.SessionSummary) {
+	if d.desktopSuppressed(update.ID) {
+		return
+	}
+	native := d.cachedDesktop(update.ID)
+	native.ID, native.Engine = update.ID, protocol.EngineDesktop
+	native.Status, native.UpdatedAt = update.Status, update.UpdatedAt
+	if update.Model != "" {
+		native.Model, native.ModelName = update.Model, update.ModelName
+	}
+	if update.Usage != nil {
+		native.Usage = update.Usage
+	}
+	d.desktopCatalog.Store(native.ID, native)
+	if native.CreatedAt.IsZero() {
+		// A monitor-only row is partial. Let the mobile merge retain the title,
+		// project, and archived fields it already has for this session.
+		d.publishSummary(update)
+		return
+	}
+	local, _ := d.acp.Get(native.ID)
+	d.publishSummary(d.mergeSession(native, local))
+}
+
+func boundedTimeline(event protocol.TimelineEvent) (protocol.TimelineEvent, json.RawMessage) {
+	encoded := protocol.JSON(event)
+	if len(encoded) < protocol.MaxFrameBytes-4096 {
+		return event, encoded
+	}
+	event = protocol.TimelineEvent{
+		Type: protocol.EventError, SessionID: event.SessionID, Engine: event.Engine,
+		Timestamp: event.Timestamp, StepIndex: event.StepIndex, ToolCallID: event.ToolCallID,
+		PermissionID: event.PermissionID, ErrorCode: protocol.CodePayloadTooLarge,
+		Text: "timeline event exceeds the WebSocket frame limit",
+	}
+	return event, protocol.JSON(event)
+}
+
+func (d *daemon) publishSummary(summary protocol.SessionSummary) {
+	d.pending.push(protocol.Envelope{
+		Version: protocol.Version, Type: protocol.TypeEvent, Method: protocol.MethodSessionStatus,
+		HostID: d.host.ID, SessionID: summary.ID, Data: protocol.JSON(summary),
+	})
+}

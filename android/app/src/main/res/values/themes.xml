@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.AndroidAgy" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F4F6FC</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

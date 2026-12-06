@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>手机远程 · AndroidAgy</title>
+<script src="/preload.js"></script>
+<style>
+  :root {
+    color-scheme: light;
+    --ui-bg: #f8fafc;
+    --ui-text: #0f172a;
+    --ui-muted: #475569;
+    --ui-card: #ffffff;
+    --ui-card-2: #f1f5f9;
+    --ui-input-bg: #f8fafc;
+    --ui-border: #cbd5e1;
+    --ui-border-focus: #2563eb;
+    --ui-accent: #2563eb;
+    --ui-accent-soft: #dbeafe;
+    --ui-green: #15803d;
+    --ui-green-soft: #dcfce7;
+    --ui-amber: #b45309;
+    --ui-amber-soft: #fef3c7;
+    --ui-red: #b91c1c;
+    --ui-red-soft: #fee2e2;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --ui-bg: var(--background, #0f131b);
+    --ui-text: #f1f5f9;
+    --ui-muted: #94a3b8;
+    --ui-card: #161c28;
+    --ui-card-2: #1e2638;
+    --ui-input-bg: #0b0f17;
+    --ui-border: rgba(255,255,255,0.12);
+    --ui-border-focus: #60a5fa;
+    --ui-accent: #3b82f6;
+    --ui-accent-soft: rgba(59,130,246,0.18);
+    --ui-green: #34d399;
+    --ui-green-soft: rgba(52,211,153,0.16);
+    --ui-amber: #fbbf24;
+    --ui-amber-soft: rgba(251,191,36,0.16);
+    --ui-red: #f87171;
+    --ui-red-soft: rgba(248,113,113,0.16);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+    background: var(--ui-bg) !important;
+    color: var(--ui-text) !important;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; max-width: 440px; margin: 0 auto; padding: 14px; }
+  .stack .stack { padding: 0; max-width: none; margin: 0; }
+  .header { display: flex; align-items: center; justify-content: space-between; padding: 2px; }
+  .brand { display: flex; align-items: center; gap: 9px; }
+  .logo {
+    width: 30px; height: 30px; border-radius: 9px;
+    background: linear-gradient(135deg, #5b7cff, #38bdf8);
+    display: grid; place-items: center; font-weight: 700; font-size: 13px; color: #fff;
+  }
+  .title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: var(--ui-text); }
+  .sub { font-size: 11px; color: var(--ui-muted); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  }
+  .pill.ok { background: var(--ui-green-soft); color: var(--ui-green); }
+  .pill.warn { background: var(--ui-amber-soft); color: var(--ui-amber); }
+  .pill.tls { background: var(--ui-accent-soft); color: var(--ui-accent); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .tabs {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+    background: var(--ui-card-2); border: 1px solid var(--ui-border); border-radius: 12px; padding: 4px;
+  }
+  .tab {
+    border: none; background: transparent; color: var(--ui-muted);
+    padding: 7px 10px; border-radius: 9px; font-size: 12px; font-weight: 600; cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .tab:hover { color: var(--ui-text); }
+  .tab.active { background: var(--ui-accent); color: #fff; }
+  .card {
+    background: var(--ui-card);
+    border: 1px solid var(--ui-border);
+    border-radius: 14px;
+    padding: 14px;
+  }
+  .qr-wrap { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 6px 0 4px; }
+  .qr-box {
+    background: #ffffff; border: 1px solid rgba(15,23,42,0.08); border-radius: 14px; padding: 12px;
+    width: 204px; height: 204px;
+    display: grid; place-items: center;
+    box-shadow: 0 6px 20px rgba(15,23,42,0.12);
+  }
+  .qr-box img { width: 100%; height: 100%; display: block; }
+  .code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 26px; font-weight: 700; letter-spacing: 0.16em; color: var(--ui-text);
+  }
+  .meta { display: flex; flex-direction: column; gap: 7px; }
+  .kv { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .k { color: var(--ui-muted); font-size: 12px; flex-shrink: 0; font-weight: 500; }
+  .v {
+    color: var(--ui-text); font-size: 12px; font-family: ui-monospace, Consolas, monospace;
+    text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  button {
+    appearance: none; border: 1px solid var(--ui-border); background: var(--ui-card-2);
+    color: var(--ui-text); border-radius: 10px; padding: 9px 12px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover { background: color-mix(in srgb, var(--ui-text) 10%, var(--ui-bg)); border-color: var(--ui-border-focus); }
+  button.primary { background: var(--ui-accent); border-color: transparent; color: #fff; }
+  button.primary:hover { filter: brightness(1.06); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .section-title { font-size: 12px; font-weight: 600; color: var(--ui-muted); letter-spacing: 0.02em; margin-bottom: 8px; }
+  .mode-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+  .mode-opt {
+    border: 1px solid var(--ui-border); background: var(--ui-input-bg); color: var(--ui-muted);
+    border-radius: 10px; padding: 10px; text-align: left; cursor: pointer;
+  }
+  .mode-opt.selected { border-color: var(--ui-accent); background: var(--ui-accent-soft); color: var(--ui-text); }
+  .mode-opt .m-title { font-size: 12px; font-weight: 600; color: var(--ui-text); }
+  .mode-opt .m-sub { font-size: 11px; color: var(--ui-muted); margin-top: 2px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+  .field label { font-size: 12px; color: var(--ui-text); font-weight: 600; }
+  .field input, .field textarea {
+    width: 100%; background: var(--ui-input-bg); border: 1px solid var(--ui-border);
+    border-radius: 9px; padding: 8px 10px; color: var(--ui-text);
+    font-family: ui-monospace, Consolas, monospace; font-size: 12px; outline: none;
+  }
+  .field input:focus, .field textarea:focus { border-color: var(--ui-border-focus); }
+  .field textarea { resize: vertical; min-height: 54px; line-height: 1.4; }
+  .hint { font-size: 11px; color: var(--ui-muted); }
+  .banner {
+    border-radius: 10px; padding: 8px 10px; font-size: 12px; margin-bottom: 10px; display: none;
+  }
+  .banner.ok { display: block; background: var(--ui-green-soft); color: var(--ui-green); }
+  .banner.err { display: block; background: var(--ui-red-soft); color: var(--ui-red); }
+  .logs {
+    font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--ui-text);
+    background: var(--ui-input-bg); border: 1px solid var(--ui-border); border-radius: 10px; padding: 8px 10px;
+    max-height: 110px; overflow-y: auto; white-space: pre-wrap; word-break: break-all;
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="header">
+    <div class="brand">
+      <div class="logo">AG</div>
+      <div>
+        <div class="title">AndroidAgy 手机远程</div>
+        <div class="sub">在插件内配置并直接扫码配对</div>
+      </div>
+    </div>
+    <span id="statusPill" class="pill warn"><span class="dot"></span>连接中</span>
+  </div>
+
+  <div class="tabs">
+    <button id="tabPair" class="tab active" onclick="switchTab('pair')">扫码配对</button>
+    <button id="tabConfig" class="tab" onclick="switchTab('config')">连接配置</button>
+  </div>
+
+  <!-- Tab 1: Direct Embedded QR & Channel Status -->
+  <div id="viewPair" class="stack">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <span class="section-title" style="margin:0;">手机扫码直连</span>
+        <span id="tlsBadge" class="pill tls" style="display:none;">TLS 1.3 指纹锁定</span>
+      </div>
+      <div class="qr-wrap">
+        <div class="qr-box" id="qrBox"><span style="color:#666;font-size:12px;">等待二维码...</span></div>
+        <div class="code" id="pairCode">------</div>
+        <div class="sub" id="expiresText" style="text-align:center;">正在连接中转服务器...</div>
+      </div>
+      <div class="actions">
+        <button class="primary" id="btnRotate" onclick="rotateCode()">刷新配对码</button>
+        <button id="btnRestart" onclick="restartBridge()">重启通道</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">通道信息</div>
+      <div class="meta">
+        <div class="kv"><span class="k">连接模式</span><span class="v" id="modeText">—</span></div>
+        <div class="kv"><span class="k">中转地址</span><span class="v" id="publicUrl">—</span></div>
+        <div class="kv"><span class="k">证书指纹</span><span class="v" id="tlsPin">—</span></div>
+        <div class="kv"><span class="k">主机 ID</span><span class="v" id="hostId">—</span></div>
+      </div>
+      <div class="actions">
+        <button onclick="switchTab('config')">修改连接配置</button>
+        <button id="btnToggle" onclick="toggleBridge()">暂停连接</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">运行日志</div>
+      <div class="logs" id="logs">等待状态...</div>
+    </div>
+  </div>
+
+  <!-- Tab 2: In-Plugin Configuration Form -->
+  <div id="viewConfig" class="stack hidden">
+    <div class="card">
+      <div class="section-title">选择连接方式</div>
+      <div class="mode-grid">
+        <button type="button" id="optDirect" class="mode-opt" onclick="selectMode('direct')">
+          <div class="m-title">局域网直连</div>
+          <div class="m-sub">同 Wi-Fi 零配置即扫即连</div>
+        </button>
+        <button type="button" id="optRelay" class="mode-opt" onclick="selectMode('relay')">
+          <div class="m-title">公网加密中转</div>
+          <div class="m-sub">支持 Windows / Linux 中转</div>
+        </button>
+      </div>
+
+      <div id="relayFields">
+        <div class="field">
+          <label for="inpRelayUrl">中转服务器地址（HTTPS / WSS）</label>
+          <input id="inpRelayUrl" type="text" placeholder="https://your-relay.example.com 或 wss://.../ws/host" />
+        </div>
+        <div class="field">
+          <label for="inpKey">主机注册密钥（Enrollment Key）</label>
+          <input id="inpKey" type="password" placeholder="留空表示保留已保存密钥" />
+          <div class="hint" id="keyHint">从 Windows / Linux Relay 启动日志复制。</div>
+        </div>
+        <div class="field">
+          <label for="inpPin">TLS 1.3 证书指纹（SPKI Pin，自签名必填）</label>
+          <input id="inpPin" type="text" placeholder="sha256/..." />
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="inpWorkspaces">允许访问的工作区目录（每行一个）</label>
+        <textarea id="inpWorkspaces" placeholder="留空默认使用当前项目根目录"></textarea>
+      </div>
+
+      <div id="cfgBanner" class="banner"></div>
+
+      <button class="primary" id="btnSaveCfg" style="width:100%;" onclick="saveConfig()">
+        保存配置并生成配对二维码
+      </button>
+    </div>
+  </div>
+</div>
+
+<script>
+let currentPaused = false;
+let busy = false;
+let activeTab = 'pair';
+let formMode = 'direct';
+let formHydrated = false;
+
+async function api(path, method = 'GET', body = null) {
+  const opts = { method, headers: {} };
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  return res.json();
+}
+
+function switchTab(tab) {
+  activeTab = tab;
+  document.getElementById('tabPair').classList.toggle('active', tab === 'pair');
+  document.getElementById('tabConfig').classList.toggle('active', tab === 'config');
+  document.getElementById('viewPair').classList.toggle('hidden', tab !== 'pair');
+  document.getElementById('viewConfig').classList.toggle('hidden', tab !== 'config');
+}
+
+function selectMode(mode) {
+  formMode = mode === 'relay' ? 'relay' : 'direct';
+  document.getElementById('optDirect').classList.toggle('selected', formMode === 'direct');
+  document.getElementById('optRelay').classList.toggle('selected', formMode === 'relay');
+  document.getElementById('relayFields').classList.toggle('hidden', formMode !== 'relay');
+}
+
+function hydrateConfigForm(cfg) {
+  if (!cfg || formHydrated) return;
+  formHydrated = true;
+  selectMode(cfg.mode || 'direct');
+  document.getElementById('inpRelayUrl').value = cfg.publicUrl || cfg.relayWs || '';
+  document.getElementById('inpPin').value = cfg.tlsPin || '';
+  document.getElementById('inpWorkspaces').value = (cfg.workspaces || []).join('\n');
+  document.getElementById('keyHint').textContent = cfg.hasEnrollmentKey
+    ? '已保存密钥：不修改可留空，输入新值将覆盖。'
+    : '必填：请粘贴 Windows / Linux Relay 生成的 Enrollment Key。';
+}
+
+function showBanner(kind, msg) {
+  const el = document.getElementById('cfgBanner');
+  el.className = 'banner ' + kind;
+  el.textContent = msg;
+}
+
+function render(state) {
+  currentPaused = Boolean(state.paused);
+  if (state.config) hydrateConfigForm(state.config);
+
+  const pill = document.getElementById('statusPill');
+  const tlsBadge = document.getElementById('tlsBadge');
+  const b = state.bridge;
+
+  if (state.paused) {
+    pill.className = 'pill warn';
+    pill.innerHTML = '<span class="dot"></span>已暂停';
+  } else if (b && b.connected) {
+    pill.className = 'pill ok';
+    pill.innerHTML = '<span class="dot"></span>已在线';
+  } else {
+    pill.className = 'pill warn';
+    pill.innerHTML = '<span class="dot"></span>连接中';
+  }
+
+  tlsBadge.style.display = (b && b.tlsPinned) ? 'inline-flex' : 'none';
+
+  const qrBox = document.getElementById('qrBox');
+  if (b && b.qrSvgDataUrl) {
+    if (!qrBox.dataset.src || qrBox.dataset.src !== b.qrSvgDataUrl) {
+      qrBox.dataset.src = b.qrSvgDataUrl;
+      qrBox.innerHTML = '';
+      const img = document.createElement('img');
+      img.src = b.qrSvgDataUrl;
+      img.alt = 'Pairing QR';
+      qrBox.appendChild(img);
+    }
+  } else {
+    qrBox.dataset.src = '';
+    qrBox.innerHTML = '<span style="color:#64748b;font-size:12px;">' + (state.paused ? '远程服务已暂停' : '等待生成二维码...') + '</span>';
+  }
+
+  document.getElementById('pairCode').textContent = (b && b.pairCode) ? b.pairCode : '------';
+  if (b && b.pairExpiresAt) {
+    const exp = new Date(b.pairExpiresAt);
+    document.getElementById('expiresText').textContent =
+      '有效期至 ' + exp.toLocaleTimeString('zh-CN', { hour12: false }) +
+      (b.tlsPinned ? '（手机扫码自动导入 TLS 指纹）' : '（手机 App 直接扫码即可配对）');
+  } else if (state.lastError) {
+    document.getElementById('expiresText').textContent = state.lastError;
+  } else {
+    document.getElementById('expiresText').textContent = state.paused ? '点击恢复连接即可重新生成二维码' : '正在连接中转服务器...';
+  }
+
+  document.getElementById('publicUrl').textContent = (b && b.publicUrl) || '—';
+  document.getElementById('modeText').textContent = b ? (b.mode === 'relay' ? '公网中转 (Relay)' : '局域网直连') : '—';
+  document.getElementById('tlsPin').textContent = (b && b.tlsPin) ? b.tlsPin.slice(0, 24) + '…' : '未启用';
+  document.getElementById('hostId').textContent = (b && b.hostId) || '—';
+
+  document.getElementById('btnToggle').textContent = currentPaused ? '恢复连接' : '暂停连接';
+  document.getElementById('btnRotate').disabled = busy || !state.reachable || currentPaused;
+
+  const logsEl = document.getElementById('logs');
+  logsEl.textContent = (state.logs && state.logs.length) ? state.logs.join('\n') : '暂无日志';
+  logsEl.scrollTop = logsEl.scrollHeight;
+}
+
+async function saveConfig() {
+  const btn = document.getElementById('btnSaveCfg');
+  btn.disabled = true;
+  showBanner('ok', '正在保存配置并重连...');
+  try {
+    const workspaces = document.getElementById('inpWorkspaces').value
+      .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const res = await api('/api/config', 'POST', {
+      mode: formMode,
+      relayUrl: document.getElementById('inpRelayUrl').value.trim(),
+      enrollmentKey: document.getElementById('inpKey').value.trim(),
+      tlsPin: document.getElementById('inpPin').value.trim(),
+      workspaces,
+    });
+    if (!res.ok) {
+      showBanner('err', res.error || '保存失败');
+      return;
+    }
+    document.getElementById('inpKey').value = '';
+    formHydrated = false;
+    hydrateConfigForm(res.config);
+    showBanner('ok', '配置已保存！正在切换至二维码页面...');
+    setTimeout(() => {
+      switchTab('pair');
+      refresh();
+    }, 650);
+  } catch (e) {
+    showBanner('err', '保存异常: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function refresh() {
+  try {
+    const data = await api('/api/state');
+    render(data);
+  } catch (e) {
+    document.getElementById('expiresText').textContent = '面板通信失败: ' + e.message;
+  }
+}
+
+async function rotateCode() {
+  busy = true;
+  document.getElementById('btnRotate').disabled = true;
+  try {
+    await api('/api/rotate', 'POST', {});
+    await refresh();
+  } finally {
+    busy = false;
+    document.getElementById('btnRotate').disabled = false;
+  }
+}
+
+async function restartBridge() {
+  busy = true;
+  try {
+    await api('/api/restart', 'POST', {});
+    setTimeout(refresh, 1000);
+  } finally {
+    busy = false;
+  }
+}
+
+async function toggleBridge() {
+  busy = true;
+  try {
+    await api('/api/toggle', 'POST', { pause: !currentPaused });
+    setTimeout(refresh, 600);
+  } finally {
+    busy = false;
+  }
+}
+
+refresh();
+setInterval(refresh, 2500);
+
+// Auto-sync light/dark theme from Antigravity host background luminance (same mechanism as Codex panel)
+(function initThemeSync() {
+  const root = document.documentElement;
+  const probe = document.createElement('span');
+  probe.style.cssText = 'position:absolute;width:0;height:0;overflow:hidden;pointer-events:none;background-color:var(--background)';
+  (document.body || root).appendChild(probe);
+
+  function parseLum(str) {
+    const m = String(str || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    if (!m) return null;
+    const [r, g, b] = [Number(m[1]), Number(m[2]), Number(m[3])].map((v) => v / 255);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+
+  function syncTheme(hint) {
+    const bgVar = root.style.getPropertyValue('--background').trim();
+    let mode = null;
+    if (bgVar) {
+      const lum = parseLum(getComputedStyle(probe).backgroundColor);
+      if (lum !== null) mode = lum < 0.5 ? 'dark' : 'light';
+    }
+    if (!mode && typeof hint === 'string') {
+      mode = /dark/i.test(hint) ? 'dark' : 'light';
+    }
+    if (mode) root.dataset.theme = mode;
+  }
+
+  syncTheme();
+  new MutationObserver(() => syncTheme()).observe(root, { attributes: true, attributeFilter: ['style'] });
+  window.addEventListener('message', (event) => {
+    if (event.data && event.data.type === 'theme-change') {
+      const hint = event.data.payload && event.data.payload.themeType;
+      syncTheme(hint);
+      requestAnimationFrame(() => syncTheme(hint));
+    }
+  });
+})();
+</script>
+</body>
+</html>

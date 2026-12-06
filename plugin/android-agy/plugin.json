@@ -1,0 +1,5 @@
+{
+  "name": "android-agy",
+  "version": "1.0.0",
+  "description": "随 Antigravity 自动启动 AndroidAgy 加密 PC Bridge，并在侧边栏提供手机远程状态、TLS 1.3 指纹与实时扫码配对面板。"
+}

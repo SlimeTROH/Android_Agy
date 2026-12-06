@@ -1,0 +1,6 @@
+{
+  "publicUrl": "https://203.0.113.42",
+  "relayWs": "wss://203.0.113.42/ws/host",
+  "enrollmentKey": "<replace-with-your-relay-enrollment-key>",
+  "tlsPin": "sha256/<replace-with-your-relay-spki-pin>"
+}

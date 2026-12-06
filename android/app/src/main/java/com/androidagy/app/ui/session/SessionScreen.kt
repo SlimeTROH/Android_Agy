@@ -1,0 +1,783 @@
+package com.androidagy.app.ui.session
+
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.androidagy.app.data.protocol.AttachmentRef
+import com.androidagy.app.data.protocol.CommandInfo
+import com.androidagy.app.data.protocol.FilesListResponse
+import com.androidagy.app.data.protocol.ModelInfo
+import com.androidagy.app.data.protocol.QuotaSummary
+import com.androidagy.app.data.protocol.SessionSummary
+import com.androidagy.app.data.protocol.SessionUpdate
+import com.androidagy.app.data.protocol.TimelineEvent
+import com.androidagy.app.data.protocol.Wire
+import com.androidagy.app.ui.attachments.AttachmentPicker
+import com.androidagy.app.ui.attachments.AttachmentPreviews
+import com.androidagy.app.ui.attachments.AttachmentUploader
+import com.androidagy.app.ui.attachments.rememberAttachmentDraft
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+
+private enum class SessionSheet { CONTROLS, MODEL, USAGE, FILES, TRANSFER }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SessionScreen(
+    session: SessionSummary?,
+    timeline: List<TimelineEvent>,
+    pendingPermissions: List<TimelineEvent>,
+    connected: Boolean,
+    busy: Boolean,
+    loadingConfiguration: Boolean,
+    error: String?,
+    onBack: () -> Unit,
+    onRetry: () -> Unit,
+    onSend: suspend (String, List<AttachmentRef>) -> Boolean,
+    uploadAttachment: AttachmentUploader,
+    onCancel: () -> Unit,
+    onPermissionDecision: (String, String) -> Unit,
+    loadModels: suspend () -> List<ModelInfo>,
+    loadDesktopQuota: suspend () -> QuotaSummary,
+    onUpdateConfig: suspend (SessionUpdate) -> Unit,
+    loadCommands: suspend () -> List<CommandInfo>,
+    listFiles: suspend (String?) -> FilesListResponse,
+    stageFile: suspend (String) -> AttachmentRef,
+    downloadFile: suspend (AttachmentRef, File, (Long, Long?) -> Unit) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var sheet by rememberSaveable(session?.id) { mutableStateOf<SessionSheet?>(null) }
+    var browserPath by rememberSaveable(session?.id) { mutableStateOf<String?>(null) }
+    var filePath by rememberSaveable(session?.id) { mutableStateOf<String?>(null) }
+    var fromBrowser by rememberSaveable(session?.id) { mutableStateOf(false) }
+    var configuring by remember(session?.id) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+    val canAct = connected && !busy && !configuring && session != null && session.status != Wire.DELETED
+    val running = session?.status == Wire.RUNNING
+    val pending = pendingPermissions.firstOrNull { !it.permissionId.isNullOrBlank() }
+    var dismissedPermission by rememberSaveable(session?.id) { mutableStateOf<String?>(null) }
+    val approvalVisible = pending != null && pending.permissionId != dismissedPermission
+    val colors = MaterialTheme.colorScheme
+
+    fun openFile(path: String, browse: Boolean) {
+        filePath = path
+        fromBrowser = browse
+        sheet = SessionSheet.TRANSFER
+    }
+
+    fun changeConfig(update: SessionUpdate, closeSheet: Boolean = false) {
+        val approvalOnly = update.approvalPolicy != null && update.model == null && update.effort == null && update.mode == null
+        if (!canAct || configuring) return
+        if (!approvalOnly && (running || loadingConfiguration)) return
+        configuring = true
+        scope.launch {
+            val failure = try {
+                onUpdateConfig(update)
+                if (closeSheet) sheet = null
+                null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                error.message?.takeIf(String::isNotBlank)?.let { "切换失败 · $it" } ?: "切换失败"
+            } finally {
+                configuring = false
+            }
+            if (failure != null) snackbar.showSnackbar(failure)
+        }
+    }
+
+    val modelLabel = remember(session?.model, session?.modelName, session?.availableModels) {
+        session?.modelName
+            ?: session?.availableModels.orEmpty().firstOrNull { it.id == session?.model }?.name
+            ?: session?.model?.takeIf(String::isNotBlank)
+            ?: if (loadingConfiguration) "读取模型…" else "选择模型"
+    }
+    val effortText = session?.effort?.takeIf(String::isNotBlank)?.let { effortLabel(it) }
+    val subtitleText = buildList {
+        add(modelLabel)
+        if (effortText != null) add("思考 $effortText")
+        if (running) add("运行中")
+    }.joinToString(" · ")
+
+    Scaffold(
+        modifier = modifier,
+        containerColor = colors.background,
+        snackbarHost = { SnackbarHost(snackbar) },
+        topBar = {
+            Column {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
+                        }
+                    },
+                    title = {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = session != null && connected && session.status != Wire.DELETED) {
+                                    sheet = SessionSheet.CONTROLS
+                                },
+                        ) {
+                            Text(
+                                session?.title?.takeIf(String::isNotBlank) ?: "对话",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (session != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = if (running) colors.tertiary else colors.primary,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        subtitleText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (running) colors.tertiary else colors.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Icon(
+                                        Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = "切换模型与思考强度",
+                                        tint = colors.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    actions = {
+                        if (session != null) {
+                            IconButton(
+                                enabled = connected && session.status != Wire.DELETED,
+                                onClick = { sheet = SessionSheet.FILES },
+                            ) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = "工作区文件", tint = colors.onSurfaceVariant)
+                            }
+                            IconButton(onClick = { sheet = SessionSheet.USAGE }) {
+                                Icon(Icons.Rounded.Speed, contentDescription = "性能与配额", tint = colors.onSurfaceVariant)
+                            }
+                        }
+                        if (running) {
+                            IconButton(enabled = canAct, onClick = onCancel) {
+                                Icon(Icons.Rounded.StopCircle, contentDescription = "停止任务", tint = colors.error)
+                            }
+                        }
+                    },
+                )
+                if (session != null) {
+                    SessionUsageBar(session.usage?.latest) { sheet = SessionSheet.USAGE }
+                } else {
+                    HorizontalDivider(color = colors.outlineVariant, thickness = 0.5.dp)
+                }
+            }
+        },
+        bottomBar = {
+            if (session != null) {
+                PromptComposer(
+                    sessionId = session.id,
+                    canSend = canAct && !running,
+                    placeholderText = when {
+                        !connected -> "主机离线，恢复后可发送"
+                        session.status == Wire.DELETED -> "会话已删除"
+                        running -> "任务运行中…"
+                        else -> "发消息，输入 / 查看指令"
+                    },
+                    onSend = onSend,
+                    uploadAttachment = uploadAttachment,
+                    loadCommands = loadCommands,
+                    commandsEnabled = connected && !approvalVisible && sheet == null && session.status != Wire.DELETED,
+                )
+            }
+        },
+    ) { insets ->
+        Column(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
+            if (!connected && session != null) {
+                SessionNotice(text = "正在等待主机重新上线…")
+            }
+            if (error != null) {
+                SessionNotice(text = error, isError = true, action = onRetry)
+            }
+            if (pending != null) {
+                Surface(color = colors.tertiaryContainer, contentColor = colors.onTertiaryContainer) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("${pendingPermissions.size} 项工具调用待审批", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                        TextButton(onClick = { dismissedPermission = null }) { Text("处理") }
+                    }
+                }
+            }
+            when {
+                timeline.isNotEmpty() -> TimelineList(
+                    sessionId = session?.id.orEmpty(),
+                    timeline = timeline,
+                    running = running,
+                    modifier = Modifier.weight(1f),
+                ) { openFile(it, false) }
+                session == null && connected && error == null -> Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+                else -> Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), Alignment.Center) {
+                    Text(
+                        when {
+                            session == null && error != null -> "无法加载对话"
+                            session == null -> "等待主机上线"
+                            running -> "正在思考与执行…"
+                            else -> "发送消息开始对话，点击顶部模型可随时切换模型与思考强度"
+                        },
+                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+        }
+    }
+
+    if (pending != null && approvalVisible) {
+        val permissionId = requireNotNull(pending.permissionId)
+        PermissionSheet(
+            event = pending,
+            enabled = canAct,
+            error = error,
+            onDismiss = { dismissedPermission = permissionId },
+            onDecision = { decision -> onPermissionDecision(permissionId, decision) },
+        )
+    } else if (session != null) {
+        when (sheet) {
+            SessionSheet.CONTROLS -> SessionControlsSheet(
+                session = session,
+                canConfigure = canAct && !running && !loadingConfiguration,
+                busy = configuring || loadingConfiguration,
+                onOpenModelPicker = { sheet = SessionSheet.MODEL },
+                onSelectEffort = { changeConfig(SessionUpdate(effort = it)) },
+                onSelectMode = { changeConfig(SessionUpdate(mode = it)) },
+                onSelectApproval = { changeConfig(SessionUpdate(approvalPolicy = it)) },
+                onDismiss = { sheet = null },
+            )
+            SessionSheet.MODEL -> ModelPickerSheet(
+                session = session,
+                busy = configuring,
+                loadModels = loadModels,
+                onDismiss = { sheet = SessionSheet.CONTROLS },
+                onSelect = { changeConfig(SessionUpdate(model = it), closeSheet = true) },
+            )
+            SessionSheet.USAGE -> UsageDetailsSheet(
+                usage = session.usage,
+                loadQuota = loadDesktopQuota.takeIf { connected },
+                onDismiss = { sheet = null },
+            )
+            SessionSheet.FILES -> FileBrowserSheet(
+                listFiles = listFiles,
+                initialPath = browserPath,
+                onPathChanged = { browserPath = it },
+                onSelect = { openFile(it, true) },
+                onDismiss = { sheet = null },
+            )
+            SessionSheet.TRANSFER -> filePath?.let { path ->
+                FileTransferSheet(path, stageFile, downloadFile) {
+                    sheet = if (fromBrowser) SessionSheet.FILES else null
+                    filePath = null
+                }
+            }
+            null -> Unit
+        }
+    }
+}
+
+@Composable
+internal fun SessionTag(
+    label: String,
+    container: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    foreground: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+) {
+    Surface(color = container, contentColor = foreground, shape = RoundedCornerShape(6.dp)) {
+        Text(
+            label,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelSmall,
+        )
+    }
+}
+
+@Composable
+private fun TimelineList(
+    sessionId: String,
+    timeline: List<TimelineEvent>,
+    running: Boolean,
+    modifier: Modifier = Modifier,
+    onFile: (String) -> Unit,
+) {
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var followsLatest by remember(sessionId) { mutableStateOf(true) }
+    val nearLatest by remember {
+        derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 56 }
+    }
+
+    // Track already-revealed character lengths per item so loaded history renders
+    // instantaneously while newly arriving live chunks stream smoothly at ~60fps.
+    var historySeeded by remember(sessionId) { mutableStateOf(false) }
+    val revealedLengths = remember(sessionId) { mutableStateMapOf<String, Int>() }
+
+    fun itemKey(chronologicalIndex: Int, item: TimelineEvent): String =
+        "$chronologicalIndex:${item.type}:${item.toolCallId.orEmpty()}"
+
+    if (!historySeeded && timeline.isNotEmpty()) {
+        timeline.forEachIndexed { idx, item ->
+            if (item.type == Wire.TEXT_DELTA || item.type == Wire.THOUGHT_DELTA) {
+                revealedLengths[itemKey(idx, item)] = item.bodyText().length
+            }
+        }
+        historySeeded = true
+    }
+
+    val pendingStreamTargets = remember(timeline) {
+        timeline.mapIndexedNotNull { idx, item ->
+            if (item.type == Wire.TEXT_DELTA || item.type == Wire.THOUGHT_DELTA) {
+                val body = item.bodyText()
+                if (body.isNotEmpty()) Triple(itemKey(idx, item), body, idx == timeline.lastIndex) else null
+            } else null
+        }
+    }
+
+    val hasUnrevealed = pendingStreamTargets.any { (key, body, _) ->
+        (revealedLengths[key] ?: 0) < body.length
+    }
+
+    LaunchedEffect(sessionId, pendingStreamTargets) {
+        if (!historySeeded) return@LaunchedEffect
+        var keepGoing = true
+        while (keepGoing) {
+            keepGoing = false
+            val unfinished = pendingStreamTargets.filter { (key, body, _) ->
+                (revealedLengths[key] ?: 0) < body.length
+            }
+            if (unfinished.isEmpty()) break
+            // Fast-complete any non-final backlog item if a newer live item has already arrived.
+            for (i in 0 until unfinished.lastIndex) {
+                val (oldKey, oldBody, _) = unfinished[i]
+                revealedLengths[oldKey] = oldBody.length
+            }
+            val (activeKey, activeBody, _) = unfinished.last()
+            val shown = revealedLengths[activeKey] ?: 0
+            val target = activeBody.length
+            if (shown < target) {
+                val remaining = target - shown
+                val step = when {
+                    remaining > 360 -> (remaining / 10).coerceAtLeast(18)
+                    remaining > 140 -> (remaining / 14).coerceAtLeast(7)
+                    remaining > 45 -> (remaining / 16).coerceAtLeast(3)
+                    remaining > 12 -> 2
+                    else -> 1
+                }
+                var next = (shown + step).coerceAtMost(target)
+                if (next < target && Character.isHighSurrogate(activeBody[next - 1])) {
+                    next = (next + 1).coerceAtMost(target)
+                }
+                revealedLengths[activeKey] = next
+                if (next < target) {
+                    keepGoing = true
+                    delay(16L)
+                }
+            }
+        }
+    }
+
+    val latestTailLength = pendingStreamTargets.lastOrNull()?.let { (key, _, _) -> revealedLengths[key] ?: 0 } ?: 0
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (!scrolling) followsLatest = nearLatest
+        }
+    }
+    LaunchedEffect(timeline.size, latestTailLength, running) {
+        if (followsLatest && !listState.isScrollInProgress) listState.scrollToItem(0)
+    }
+
+    Box(modifier.fillMaxWidth()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            reverseLayout = true,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (running || hasUnrevealed) {
+                item(key = "live-streaming-indicator") {
+                    LiveStreamingPill(isStreamingText = hasUnrevealed)
+                }
+            }
+            itemsIndexed(
+                timeline.asReversed(),
+                key = { reversedIndex, item -> itemKey(timeline.lastIndex - reversedIndex, item) },
+            ) { reversedIndex, event ->
+                val chronologicalIndex = timeline.lastIndex - reversedIndex
+                val key = itemKey(chronologicalIndex, event)
+                val streamable = event.type == Wire.TEXT_DELTA || event.type == Wire.THOUGHT_DELTA
+                val shown = if (streamable) (revealedLengths[key] ?: 0) else null
+                val fullLen = if (streamable) event.bodyText().length else 0
+                val isActivelyRevealing = streamable && shown != null && shown < fullLen
+                TimelineEntry(
+                    event = event,
+                    onFile = onFile,
+                    revealedLength = shown,
+                    isStreaming = isActivelyRevealing,
+                )
+            }
+        }
+        if (!nearLatest) {
+            SmallFloatingActionButton(
+                onClick = {
+                    followsLatest = true
+                    scope.launch { listState.scrollToItem(0) }
+                },
+                shape = CircleShape,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(14.dp),
+            ) {
+                Icon(Icons.Rounded.ArrowDownward, contentDescription = "回到最新", modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveStreamingPill(isStreamingText: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val transition = rememberInfiniteTransition(label = "live-pulse")
+    val pulseAlpha by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 750),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "pulse-alpha",
+    )
+    Row(
+        modifier = Modifier.padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .alpha(pulseAlpha)
+                .clip(CircleShape)
+                .background(if (isStreamingText) colors.primary else colors.tertiary),
+        )
+        Text(
+            text = if (isStreamingText) "实时输出中…" else "实时同步中 · 思考或调用工具…",
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun SessionNotice(text: String, isError: Boolean = false, action: (() -> Unit)? = null) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        color = if (isError) colors.errorContainer else colors.surfaceContainer,
+        contentColor = if (isError) colors.onErrorContainer else colors.onSurfaceVariant,
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            if (action != null) TextButton(onClick = action) { Text("重试") }
+        }
+    }
+}
+
+@Composable
+private fun PromptComposer(
+    sessionId: String,
+    canSend: Boolean,
+    placeholderText: String,
+    onSend: suspend (String, List<AttachmentRef>) -> Boolean,
+    uploadAttachment: AttachmentUploader,
+    loadCommands: suspend () -> List<CommandInfo>,
+    commandsEnabled: Boolean,
+) {
+    var draft by rememberSaveable(sessionId) { mutableStateOf("") }
+    var paletteOpen by rememberSaveable(sessionId) { mutableStateOf(false) }
+    var submitting by remember(sessionId) { mutableStateOf(false) }
+    val attachments = rememberAttachmentDraft(sessionId)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val prefix = slashPrefix(draft)
+    val commands = commandCatalog(sessionId, commandsEnabled && (paletteOpen || prefix != null), loadCommands)
+    val colors = MaterialTheme.colorScheme
+    val readyToSend = canSend && !submitting && !attachments.loading && (draft.isNotBlank() || attachments.files.isNotEmpty())
+
+    fun send(text: String, includeDraft: Boolean) {
+        if (!canSend || submitting) return
+        submitting = true
+        scope.launch {
+            try {
+                val uploaded = if (includeDraft) attachments.upload(context, uploadAttachment) ?: return@launch else emptyList()
+                if (onSend(text, uploaded) && includeDraft) {
+                    if (draft == text) draft = ""
+                    attachments.clear(context)
+                }
+            } finally {
+                submitting = false
+            }
+        }
+    }
+
+    Surface(color = colors.background) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            AttachmentPreviews(attachments, enabled = !submitting, modifier = Modifier.padding(horizontal = 4.dp))
+            CommandSuggestions(commands, prefix, commandsEnabled && !submitting) { draft = it }
+
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = colors.surfaceContainerLow,
+                border = BorderStroke(0.8.dp, colors.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    AttachmentPicker(attachments, enabled = !submitting)
+                    CommandPaletteButton(commandsEnabled && !submitting) { paletteOpen = true }
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .heightIn(min = 38.dp, max = 132.dp)
+                            .padding(horizontal = 4.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (draft.isEmpty()) {
+                            Text(
+                                placeholderText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            enabled = !submitting,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+                            cursorBrush = SolidColor(colors.primary),
+                            maxLines = 5,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    FilledIconButton(
+                        onClick = { send(draft, includeDraft = true) },
+                        enabled = readyToSend,
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary,
+                            disabledContainerColor = colors.surfaceContainerHigh,
+                            disabledContentColor = colors.onSurfaceVariant.copy(alpha = 0.5f),
+                        ),
+                        modifier = Modifier.padding(bottom = 1.dp).size(36.dp),
+                    ) {
+                        if (submitting || attachments.uploading) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.onPrimary)
+                        } else {
+                            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "发送", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (paletteOpen && commandsEnabled) CommandPaletteSheet(
+        catalog = commands,
+        prefix = prefix,
+        canSend = canSend && !submitting,
+        onFill = { draft = it; paletteOpen = false },
+        onSend = { command -> paletteOpen = false; send(command, includeDraft = false) },
+        onDismiss = { paletteOpen = false },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PermissionSheet(
+    event: TimelineEvent,
+    enabled: Boolean,
+    error: String?,
+    onDismiss: () -> Unit,
+    onDecision: (String) -> Unit,
+) {
+    val request = event.data as? JsonObject
+    val tool = request?.get("toolCall") as? JsonObject
+    val options = request?.get("options") as? JsonArray
+    val rawInput = tool?.get("rawInput")?.takeUnless { it == JsonNull }
+    val arguments = rawInput ?: tool?.get("args") ?: tool?.get("arguments")
+    val diffBlocks = (tool?.get("content") as? JsonArray).orEmpty().mapNotNull { part ->
+        val block = part as? JsonObject
+        if (block.string("type") == "diff") readDiff(null, block) else null
+    }
+    val supportsAllow = options == null || options.any { (it as? JsonObject).string("kind") == Wire.ALLOW_ONCE }
+    val supportsSession = rawInput != null && (tool.string("name") != null || tool.string("kind") != null)
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("工具调用审批", style = MaterialTheme.typography.headlineSmall)
+            Text(
+                event.title?.takeIf(String::isNotBlank) ?: tool.string("title") ?: tool.string("name") ?: "工具调用",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            arguments?.let { CodePanel("参数", it.displayText()) }
+            diffBlocks.forEach { DiffPanel(it) }
+            if (error != null) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            if (supportsSession) {
+                Text(
+                    "本会话自动放行适用于参数完全相同的工具操作。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Button(
+                onClick = { onDecision(Wire.ALLOW_ONCE) },
+                enabled = enabled && supportsAllow,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("允许一次") }
+            FilledTonalButton(
+                onClick = { onDecision(Wire.ALLOW_SESSION) },
+                enabled = enabled && supportsAllow && supportsSession,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("本会话自动放行") }
+            OutlinedButton(
+                onClick = { onDecision(Wire.DENY) },
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("拒绝", color = if (enabled) MaterialTheme.colorScheme.error else Color.Unspecified) }
+        }
+    }
+}
+
+internal fun String?.statusLabel() = when (this) {
+    null, "" -> "已更新"
+    Wire.RUNNING, "in_progress" -> "运行中"
+    Wire.IDLE -> "空闲"
+    "pending" -> "待执行"
+    "done", "completed", "success" -> "完成"
+    Wire.DELETED -> "已删除"
+    Wire.FAILED, "failed" -> "失败"
+    "canceled", "cancelled" -> "已停止"
+    else -> this
+}

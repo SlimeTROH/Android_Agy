@@ -1,0 +1,266 @@
+package com.androidagy.app.ui.session
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.androidagy.app.data.protocol.TimelineEvent
+import com.androidagy.app.data.protocol.UsageDisplay
+import com.androidagy.app.data.protocol.Wire
+import com.androidagy.app.ui.attachments.SentAttachment
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
+
+@Composable
+internal fun TimelineEntry(
+    event: TimelineEvent,
+    onFile: (String) -> Unit,
+    revealedLength: Int? = null,
+    isStreaming: Boolean = false,
+) {
+    when (event.type) {
+        Wire.USER_MESSAGE -> UserMessage(event)
+        Wire.THOUGHT_DELTA -> {
+            val rendered = event.visibleBodyText(revealedLength, isStreaming)
+            ExpandableEntry(
+                title = if (isStreaming) "正在思考…" else "思考过程",
+                icon = Icons.Rounded.Psychology,
+            ) { Markdown(rendered) }
+        }
+        Wire.TEXT_DELTA -> {
+            val rendered = event.visibleBodyText(revealedLength, isStreaming)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Markdown(rendered)
+                if (!isStreaming) {
+                    TimelineFileChips(event, onFile)
+                    TokenStats(event)
+                }
+            }
+        }
+        Wire.TOOL_CALL, Wire.TOOL_UPDATE -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            ToolEntry(event)
+            TimelineFileChips(event, onFile)
+        }
+        Wire.DIFF -> {
+            val patch = remember(event.text, event.data) { readDiff(event.text, event.data) }
+            if (patch != null) DiffPanel(patch, title = event.title)
+            else if (event.bodyText().isNotBlank()) CodePanel(event.title ?: "Diff", event.bodyText())
+        }
+        Wire.PERMISSION_REQUEST -> TimelineNote("工具审批请求", event, details = event.title)
+        Wire.PERMISSION_RESPONSE -> TimelineNote("审批 · ${event.decision.permissionLabel()}", event, details = event.approvalReason())
+        Wire.STATUS_CHANGE -> TimelineNote(event.status.statusLabel(), event, details = event.title)
+        Wire.USAGE_UPDATE -> Unit
+        Wire.ERROR -> TimelineNote("错误", event, details = event.bodyText().takeIf(String::isNotBlank), error = true)
+        Wire.DONE -> {
+            val reason = (event.data as? JsonObject).string("stopReason")
+            val label = when {
+                event.status == Wire.FAILED -> "任务失败"
+                reason == "cancelled" || reason == "canceled" -> "任务已停止"
+                else -> "任务完成"
+            }
+            TimelineNote(label, event, details = reason.stopReasonLabel(), error = event.status == Wire.FAILED)
+        }
+        else -> if (event.bodyText().isNotBlank()) TimelineNote(event.type, event, details = event.bodyText())
+    }
+}
+
+@Composable
+private fun UserMessage(event: TimelineEvent) {
+    val colors = MaterialTheme.colorScheme
+    val attachments = remember(event.data) { event.attachments }
+    Row(Modifier.fillMaxWidth().padding(start = 48.dp), horizontalArrangement = Arrangement.End) {
+        Surface(
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp),
+            color = colors.primaryContainer,
+            contentColor = colors.onPrimaryContainer,
+        ) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                val text = if (attachments.isEmpty()) event.bodyText() else event.text.orEmpty()
+                if (text.isNotBlank()) SelectionContainer {
+                    Text(text, style = MaterialTheme.typography.bodyLarge)
+                }
+                attachments.forEach { SentAttachment(it) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolEntry(event: TimelineEvent) {
+    val objectData = event.data as? JsonObject
+    val arguments = objectData?.get("rawInput") ?: objectData?.get("arguments") ?: objectData?.get("args")
+    val output = objectData?.get("rawOutput") ?: objectData?.get("output") ?: objectData?.get("content")
+    val dataWithoutNativeFrame = event.data.takeUnless { objectData.string("sessionUpdate") != null }
+    val title = event.title?.takeIf(String::isNotBlank) ?: objectData.string("title") ?: objectData.string("name") ?: "工具调用"
+    ExpandableEntry(title, event.status?.takeIf(String::isNotBlank)?.statusLabel(), icon = Icons.Rounded.Build) {
+        val input = arguments ?: dataWithoutNativeFrame.takeIf { event.type == Wire.TOOL_CALL }
+        val result = output ?: dataWithoutNativeFrame.takeIf { event.type == Wire.TOOL_UPDATE }
+        if (input != null && input != JsonNull) CodePanel("参数", input.displayText())
+        if (!event.text.isNullOrBlank()) CodePanel("输出", event.text)
+        if (result != null && result != JsonNull) {
+            val withoutDiff = if (result is JsonArray) JsonArray(result.filter { (it as? JsonObject).string("type") != Wire.DIFF }) else result
+            if (withoutDiff !is JsonArray || withoutDiff.isNotEmpty()) CodePanel("结果", withoutDiff.displayText())
+        }
+        TokenStats(event)
+    }
+}
+
+@Composable
+private fun ExpandableEntry(
+    title: String,
+    badge: String? = null,
+    icon: ImageVector? = null,
+    body: @Composable () -> Unit,
+) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = colors.surfaceContainerLow,
+    ) {
+        Column {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 38.dp)
+                    .clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "展开") { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                if (icon != null) {
+                    Icon(icon, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(15.dp))
+                }
+                Text(
+                    title,
+                    Modifier.weight(1f),
+                    maxLines = if (expanded) 3 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.onSurface,
+                )
+                if (badge != null) SessionTag(badge)
+                Icon(
+                    if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "收起" else "展开",
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            if (expanded) {
+                HorizontalDivider(color = colors.outlineVariant, thickness = 0.5.dp)
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { body() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimelineNote(label: String, event: TimelineEvent, details: String? = null, error: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    val foreground = if (error) colors.onErrorContainer else colors.onSurfaceVariant
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = if (error) colors.errorContainer else colors.surfaceContainerLow,
+        contentColor = foreground,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SessionTag(
+                    label,
+                    container = if (error) colors.error else colors.surfaceContainerHigh,
+                    foreground = if (error) colors.onError else foreground,
+                )
+                if (error && !event.errorCode.isNullOrBlank()) {
+                    Text(event.errorCode, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                }
+            }
+            if (!details.isNullOrBlank()) {
+                SelectionContainer { Text(details, style = MaterialTheme.typography.bodySmall) }
+            }
+            TokenStats(event, color = foreground)
+        }
+    }
+}
+
+@Composable
+private fun TokenStats(event: TimelineEvent, color: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
+    val measured = UsageDisplay.footer(event.usage)
+    if (measured != null) {
+        Text(measured, color = color, style = MaterialTheme.typography.labelSmall)
+        return
+    }
+    val usage = (event.data as? JsonObject)?.get("usage") as? JsonObject
+    val input = event.inputTokens ?: (usage?.get("inputTokens") as? JsonPrimitive)?.longOrNull
+    val output = event.outputTokens ?: (usage?.get("outputTokens") as? JsonPrimitive)?.longOrNull
+    if (input != null || output != null) {
+        val counters = listOfNotNull(input?.let { "输入 $it" }, output?.let { "输出 $it" })
+        Text("Token · ${counters.joinToString(" · ")}", color = color, style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+internal fun TimelineEvent.bodyText() = text?.takeIf(String::isNotEmpty) ?: data?.displayText().orEmpty()
+
+private fun TimelineEvent.visibleBodyText(revealedLength: Int?, isStreaming: Boolean): String {
+    val full = bodyText()
+    if (revealedLength == null || revealedLength >= full.length) {
+        return if (isStreaming && full.isNotEmpty()) "$full ▍" else full
+    }
+    val safeEnd = revealedLength.coerceIn(0, full.length)
+    return full.substring(0, safeEnd) + "▍"
+}
+
+private fun String?.permissionLabel() = when (this) {
+    Wire.ALLOW_ONCE -> "允许一次"
+    Wire.ALLOW_SESSION -> "本会话自动放行"
+    Wire.DENY -> "已拒绝"
+    null, "" -> "已处理"
+    else -> this
+}
+
+private fun TimelineEvent.approvalReason(): String? {
+    val message = (data as? JsonObject)?.string("reason") ?: text
+    return message?.takeIf(String::isNotBlank)
+}
+
+private fun String?.stopReasonLabel(): String? = when (this) {
+    null, "", "end_turn", "cancelled", "canceled" -> null
+    "max_tokens" -> "已达到输出长度上限"
+    "refusal" -> "模型拒绝了该请求"
+    else -> this
+}

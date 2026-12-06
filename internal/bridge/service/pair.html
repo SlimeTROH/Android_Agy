@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Pair with AndroidAgy</title>
+<style>
+  :root { color-scheme: dark; background: #0e1514; color: #f2fbf8; font: 16px system-ui, sans-serif; }
+  body { display: grid; min-height: 100dvh; place-items: center; margin: 0; }
+  main { width: min(24rem, calc(100% - 3rem)); padding: 1.5rem; box-sizing: border-box; background: #16211f; border: 1px solid #30433e; border-radius: 1rem; text-align: center; }
+  h1 { margin: 0; font-size: 1.45rem; }
+  p { margin: .65rem 0; color: #b9cfc8; }
+  #connection[data-online="true"] { color: #8af0c2; }
+  #qr { width: min(100%, 16rem); margin: 1rem auto .65rem; background: white; border-radius: .5rem; overflow: hidden; }
+  svg { display: block; width: 100%; }
+  #code { font: 700 2rem ui-monospace, monospace; letter-spacing: .2em; padding-inline-start: .2em; }
+  #relay { font: .85rem ui-monospace, monospace; overflow-wrap: anywhere; }
+  button { margin-top: .9rem; padding: .55rem .85rem; color: inherit; background: #243b35; border: 1px solid #426459; border-radius: .5rem; font: inherit; cursor: pointer; }
+  button:focus-visible { outline: 2px solid #8af0c2; outline-offset: 3px; }
+</style>
+<main>
+  <h1>Pair with AndroidAgy</h1>
+  <p id="connection" role="status">Connecting to relay</p>
+  <div id="qr"></div>
+  <p id="instruction">Waiting for a pairing code</p>
+  <div id="code" aria-label="Pairing code"></div>
+  <p id="relay"></p>
+  <p id="expiry"></p>
+  <button id="refresh" type="button">New pairing code</button>
+</main>
+<script>
+  const connection = document.getElementById('connection');
+  const qr = document.getElementById('qr');
+  const instruction = document.getElementById('instruction');
+  const code = document.getElementById('code');
+  const relay = document.getElementById('relay');
+  const expiry = document.getElementById('expiry');
+  const refresh = document.getElementById('refresh');
+  let renderedSVG = '';
+  async function update() {
+    try {
+      const response = await fetch('/pair/status', {cache: 'no-store'});
+      if (!response.ok) throw new Error(response.status);
+      const state = await response.json();
+      connection.textContent = state.online ? 'Bridge connected' : 'Bridge reconnecting';
+      connection.dataset.online = state.online;
+      if ((state.svg || '') !== renderedSVG) {
+        renderedSVG = state.svg || '';
+        qr.innerHTML = renderedSVG;
+      }
+      code.textContent = state.pairCode || '';
+      relay.textContent = state.relayUrl || '';
+      instruction.textContent = state.pairCode ? 'Scan the QR code or enter this code in the app' : 'Waiting for a pairing code';
+      expiry.textContent = state.expiresAt ? 'Expires at ' + new Date(state.expiresAt).toLocaleTimeString() : '';
+    } catch {
+      connection.textContent = 'Pairing service unreachable';
+      connection.dataset.online = false;
+    }
+  }
+  refresh.addEventListener('click', async () => {
+    refresh.disabled = true;
+    try {
+      await fetch('/pair/refresh', {method: 'POST', headers: {'X-AGY-Pair-UI': '1'}});
+    } finally {
+      setTimeout(() => { refresh.disabled = false; update(); }, 1000);
+    }
+  });
+  update();
+  setInterval(update, 2000);
+</script>
+</html>

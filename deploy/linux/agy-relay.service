@@ -1,0 +1,18 @@
+[Unit]
+Description=AndroidAgy Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=agy-relay
+StateDirectoryMode=0700
+EnvironmentFile=/etc/agy-relay.env
+ExecStart=/usr/local/bin/agy-relay --listen 127.0.0.1:8787 --state-dir /var/lib/agy-relay
+Restart=on-failure
+RestartSec=3
+ProtectSystem=strict
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
