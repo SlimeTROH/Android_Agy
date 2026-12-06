@@ -73,3 +73,40 @@ func TestAccumulateOnlyAddsTurnCounters(t *testing.T) {
 		t.Fatalf("unexpected totals: %+v, previous %+v", current.Cumulative, previous.Cumulative)
 	}
 }
+
+func TestAccumulateWeightsCacheHitsByPromptTokens(t *testing.T) {
+	inclusive := Measure(ReportedTokens{
+		InputTokens: int64Pointer(1000), CachedReadTokens: int64Pointer(100), CachedWriteTokens: int64Pointer(50),
+		OutputTokens: int64Pointer(100), TotalTokens: int64Pointer(1100),
+	}, 0)
+	exclusive := Measure(ReportedTokens{
+		InputTokens: int64Pointer(100), CachedReadTokens: int64Pointer(50), CachedWriteTokens: int64Pointer(50),
+		OutputTokens: int64Pointer(10), TotalTokens: int64Pointer(210),
+	}, 0)
+	previous := Accumulate(Accumulate(nil, inclusive), exclusive)
+	if total := previous.Cumulative; total.CacheHitPercent == nil || *total.CacheHitPercent != 12.5 || total.ContextTokens != 0 {
+		t.Fatalf("expected 150 hits across 1200 prompt tokens: %+v", total)
+	}
+
+	cold := Measure(ReportedTokens{InputTokens: int64Pointer(800)}, 0)
+	current := Accumulate(previous, cold)
+	if total := current.Cumulative; total.CacheHitPercent == nil || *total.CacheHitPercent != 7.5 || total.ContextTokens != 0 {
+		t.Fatalf("expected 150 hits across 2000 prompt tokens: %+v", total)
+	}
+	if *previous.Cumulative.CacheHitPercent != 12.5 || current.TurnCount != 3 {
+		t.Fatalf("accumulation changed the previous snapshot or lost a turn: %+v", current)
+	}
+}
+
+func TestAccumulatePreservesReportedZeroCacheHits(t *testing.T) {
+	input := Measure(ReportedTokens{InputTokens: int64Pointer(120)}, 0)
+	previous := Accumulate(nil, input)
+	if previous.Cumulative.CacheHitPercent != nil {
+		t.Fatalf("a missing cache counter should remain unreported: %+v", previous.Cumulative)
+	}
+	zero := Measure(ReportedTokens{InputTokens: int64Pointer(240), CachedReadTokens: int64Pointer(0)}, 0)
+	current := Accumulate(Accumulate(previous, zero), input)
+	if total := current.Cumulative; total.CacheHitPercent == nil || *total.CacheHitPercent != 0 {
+		t.Fatalf("expected reported zero cache hits to survive subsequent turns: %+v", total)
+	}
+}

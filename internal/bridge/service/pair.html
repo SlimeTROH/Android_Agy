@@ -26,6 +26,9 @@
   <div id="code" aria-label="Pairing code"></div>
   <p id="relay"></p>
   <p id="expiry"></p>
+  <p id="e2ee"></p>
+  <input id="pair-uri" readonly hidden aria-label="Private pairing URI">
+  <button id="copy" type="button" hidden>Copy private pairing link</button>
   <button id="refresh" type="button">New pairing code</button>
 </main>
 <script>
@@ -36,6 +39,9 @@
   const relay = document.getElementById('relay');
   const expiry = document.getElementById('expiry');
   const refresh = document.getElementById('refresh');
+  const e2ee = document.getElementById('e2ee');
+  const pairURI = document.getElementById('pair-uri');
+  const copy = document.getElementById('copy');
   let renderedSVG = '';
   async function update() {
     try {
@@ -50,13 +56,27 @@
       }
       code.textContent = state.pairCode || '';
       relay.textContent = state.relayUrl || '';
-      instruction.textContent = state.pairCode ? 'Scan the QR code or enter this code in the app' : 'Waiting for a pairing code';
+      instruction.textContent = state.pairCode ? 'Scan the QR code or paste the private pairing link in the app' : 'Waiting for a pairing code';
       expiry.textContent = state.expiresAt ? 'Expires at ' + new Date(state.expiresAt).toLocaleTimeString() : '';
+      e2ee.textContent = state.e2eeFingerprint ? 'End-to-end encrypted · ' + state.e2eeFingerprint : '';
+      pairURI.value = state.pairingUri || '';
+      copy.hidden = !pairURI.value;
+      if (!pairURI.value) pairURI.hidden = true;
     } catch {
       connection.textContent = 'Pairing service unreachable';
       connection.dataset.online = false;
     }
   }
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(pairURI.value);
+      copy.textContent = 'Copied';
+      setTimeout(() => { copy.textContent = 'Copy private pairing link'; }, 1500);
+    } catch {
+      pairURI.hidden = false;
+      pairURI.select();
+    }
+  });
   refresh.addEventListener('click', async () => {
     refresh.disabled = true;
     try {

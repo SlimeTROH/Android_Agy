@@ -5,8 +5,9 @@ data class HostChoice(
     val name: String,
     val origin: String,
     val tlsPin: String? = null,
+    val e2eeEnabled: Boolean = false,
 ) {
     val tlsPinned: Boolean get() = tlsPin != null
 }
 
-fun HostProfile.toHostChoice(): HostChoice = HostChoice(hostId, name, relayUrl, tlsPin)
+fun HostProfile.toHostChoice(): HostChoice = HostChoice(hostId, name, relayUrl, tlsPin, e2eeEnabled)

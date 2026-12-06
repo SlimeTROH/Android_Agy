@@ -34,6 +34,8 @@ type relayOptions struct {
 	keyPath        string
 	autoEnrollment bool
 	configPath     string
+	openEnrollment bool
+	maxHosts       int
 }
 
 type relaySettings struct {
@@ -123,6 +125,9 @@ func prepareRelay(options relayOptions) (relaySettings, error) {
 
 func relayEnrollmentKey(options relayOptions) (string, error) {
 	key := options.enrollment
+	if key == "" && options.openEnrollment {
+		return "", nil
+	}
 	if key == "" && options.autoEnrollment {
 		path := filepath.Join(options.stateDir, "enrollment.key")
 		saved, err := os.ReadFile(path)

@@ -41,11 +41,14 @@ type transcriptStep struct {
 		Name string          `json:"name"`
 		Args json.RawMessage `json:"args"`
 	} `json:"tool_calls"`
-	Media []struct {
-		MimeType string `json:"mime_type"`
-		URI      string `json:"uri"`
-	} `json:"media"`
-	Diff json.RawMessage `json:"diff"`
+	Media []transcriptMedia `json:"media"`
+	Diff  json.RawMessage   `json:"diff"`
+}
+
+type transcriptMedia struct {
+	MimeType    string `json:"mime_type"`
+	URI         string `json:"uri"`
+	DisplayName string `json:"display_name"`
 }
 
 func decodeTranscriptStep(line []byte) (transcriptStep, bool, error) {
@@ -61,14 +64,6 @@ func decodeTranscriptStep(line []byte) (transcriptStep, bool, error) {
 		return step, false, errors.New("Desktop transcript step has no type")
 	}
 	return step, true, nil
-}
-
-func transcriptEvents(id string, line []byte) ([]protocol.TimelineEvent, error) {
-	step, present, err := decodeTranscriptStep(line)
-	if !present || err != nil {
-		return nil, err
-	}
-	return step.events(id), nil
 }
 
 func (step transcriptStep) events(id string) []protocol.TimelineEvent {
@@ -189,8 +184,8 @@ func (step transcriptStep) withUserMedia(event protocol.TimelineEvent) protocol.
 	var data protocol.UserMessageData
 	_ = json.Unmarshal(event.Data, &data)
 	legacy := len(data.Attachments)
-	for _, media := range step.Media {
-		if media.MimeType == "" || media.URI == "" {
+	for index, media := range step.Media {
+		if media.MimeType == "" {
 			continue
 		}
 		kind := protocol.AttachmentFile
@@ -202,13 +197,20 @@ func (step transcriptStep) withUserMedia(event protocol.TimelineEvent) protocol.
 		if parsed, err := url.Parse(media.URI); err == nil && parsed.Path != "" && !strings.EqualFold(parsed.Scheme, "data") {
 			name = attachment.Filename(parsed.Path)
 		}
+		if media.DisplayName != "" {
+			name = attachment.Filename(media.DisplayName)
+		}
 		if slices.ContainsFunc(data.Attachments[:legacy], func(ref protocol.AttachmentRef) bool {
 			return ref.MimeType == media.MimeType && ref.Name == name
 		}) {
 			continue
 		}
+		source := media.URI
+		if source == "" {
+			source = fmt.Sprintf("%s:%s:%d:%s", event.SessionID, event.Timestamp, index, name)
+		}
 		data.Attachments = append(data.Attachments, protocol.AttachmentRef{
-			ID:   fmt.Sprintf("desktop-media-%x", sha256.Sum256([]byte(media.URI))),
+			ID:   fmt.Sprintf("desktop-media-%x", sha256.Sum256([]byte(source))),
 			Name: name, MimeType: media.MimeType, Kind: kind,
 		})
 	}
@@ -233,12 +235,12 @@ func editDiff(call protocol.TimelineEvent, args json.RawMessage) (protocol.Timel
 }
 
 func normalizeToolStatus(status string) string {
-	switch status {
+	switch strings.ToUpper(status) {
 	case "RUNNING":
 		return "in_progress"
 	case "DONE":
 		return "completed"
-	case "ERROR":
+	case "ERROR", "FAILED":
 		return "failed"
 	default:
 		return strings.ToLower(status)

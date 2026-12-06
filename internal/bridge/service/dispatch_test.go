@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,8 +15,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/androidagy/androidagy/internal/bridge/desktop"
+	"github.com/androidagy/androidagy/internal/bridge/screen"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
@@ -23,6 +26,54 @@ const (
 	testConversationService = "/product.v1.ConversationService/"
 	testLanguageService     = "/exa.language_server_pb.LanguageServerService/"
 )
+
+func TestHostScreenshotDispatch(t *testing.T) {
+	input := protocol.HostScreenshotRequest{Display: 1, MaxWidth: 1280, Quality: 70}
+	want := protocol.HostScreenshotResponse{
+		MimeType: "image/jpeg", Width: 1280, Height: 720, Display: 1, DisplayCount: 2,
+		SizeBytes: 3, CapturedAt: time.Unix(1700000000, 0).UTC(), DataBase64: "AQID",
+	}
+	for _, test := range []struct {
+		name string
+		err  error
+		code string
+	}{
+		{name: "capture"},
+		{name: "locked", err: fmt.Errorf("capture: %w", screen.ErrScreenLocked), code: protocol.CodeUnavailable},
+		{name: "unsupported platform", err: screen.ErrUnsupported, code: protocol.CodeUnsupported},
+		{name: "invalid display", err: screen.ErrInvalidDisplay, code: protocol.CodeBadRequest},
+		{name: "internal error", err: errors.New("capture failed"), code: protocol.CodeInternal},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			called := false
+			bridge := &daemon{captureScreenshot: func(got protocol.HostScreenshotRequest) (protocol.HostScreenshotResponse, error) {
+				called = true
+				if got != input {
+					t.Fatalf("capture request = %+v, want %+v", got, input)
+				}
+				return want, test.err
+			}}
+			request := protocol.Envelope{Method: protocol.MethodHostScreenshot, ID: "shot", Data: protocol.JSON(input)}
+			reply := bridge.execute(t.Context(), request)
+			if !called || reply.ID != request.ID {
+				t.Fatalf("screenshot dispatcher response = %+v", reply)
+			}
+			if test.err != nil {
+				if reply.Error == nil || reply.Error.Code != test.code {
+					t.Fatalf("screenshot error = %+v, want %s", reply.Error, test.code)
+				}
+				if test.code == protocol.CodeUnavailable && reply.Error.Message != "PC 当前处于锁屏或熄屏状态，无法截屏" {
+					t.Fatalf("lock-screen message = %q", reply.Error.Message)
+				}
+				return
+			}
+			var got protocol.HostScreenshotResponse
+			if err := json.Unmarshal(reply.Data, &got); err != nil || got != want {
+				t.Fatalf("screenshot response = %+v, err = %v, want %+v", got, err, want)
+			}
+		})
+	}
+}
 
 func newDesktopTestClient(t *testing.T, home string, handler http.HandlerFunc) *desktop.Client {
 	t.Helper()

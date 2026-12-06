@@ -219,6 +219,93 @@ func TestNativeDesktopSessionReadsAndSendsWithoutACP(t *testing.T) {
 	assertACPDidNotStart(t, started)
 }
 
+func TestRunningDesktopSessionUpdatesPresetAndPublishesStatus(t *testing.T) {
+	const id = "running-controls"
+	home := t.TempDir()
+	var preset atomic.Value
+	preset.Store("AGENT_PERMISSION_PRESET_DEFAULT")
+	client := newDesktopTestClient(t, home, func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case testConversationService + "ListConversations":
+			_, _ = io.WriteString(w, `{"conversations":[]}`)
+		case testConversationService + "GetConversation":
+			_, _ = fmt.Fprintf(w, `{"id":%q,"annotations":{"title":"Running task","permissionPreset":%q},"state":{"runState":"RUN_STATE_RUNNING"}}`, id, preset.Load())
+		case testLanguageService + "UpdateConversationAnnotations":
+			preset.Store(readDesktopPreset(t, req, id))
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			t.Errorf("unexpected Desktop request: %s", req.URL.Path)
+			http.NotFound(w, req)
+		}
+	})
+	manager, started := newRoutingACPManager(t)
+	d := &daemon{desktop: client, acp: manager, pending: newEventQueue(io.Discard)}
+	auto := "auto"
+	for _, tc := range []struct {
+		method string
+		body   any
+		mode   string
+		preset string
+		policy protocol.ApprovalPolicy
+	}{
+		{protocol.MethodSessionsUpdate, protocol.SessionUpdate{Mode: &auto}, "auto", "AGENT_PERMISSION_PRESET_AUTO", protocol.ApprovalAuto},
+		{protocol.MethodSessionsSetApproval, protocol.ApprovalPolicySet{ApprovalPolicy: protocol.ApprovalAsk}, "default", "AGENT_PERMISSION_PRESET_DEFAULT", protocol.ApprovalAsk},
+		{protocol.MethodSessionsSetApproval, protocol.ApprovalPolicySet{ApprovalPolicy: protocol.ApprovalAuto}, "turbo", "AGENT_PERMISSION_PRESET_TURBO", protocol.ApprovalAuto},
+	} {
+		result, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: tc.method, SessionID: id, Data: protocol.JSON(tc.body)})
+		updated, ok := result.(protocol.SessionSummary)
+		if err != nil || !ok || updated.Status != protocol.StatusRunning || updated.Mode != tc.mode || updated.ApprovalPolicy != tc.policy || preset.Load() != tc.preset {
+			t.Fatalf("running Desktop %s result = %+v, %v; preset=%s", tc.method, result, err, preset.Load())
+		}
+		event, ok := d.pending.pop()
+		var published protocol.SessionSummary
+		if !ok || event.Method != protocol.MethodSessionStatus || event.SessionID != id || json.Unmarshal(event.Data, &published) != nil || published.Mode != updated.Mode || published.ApprovalPolicy != updated.ApprovalPolicy {
+			t.Fatalf("running Desktop %s missing from status events: %+v", tc.method, event)
+		}
+	}
+	model := "different-model"
+	response := d.execute(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsUpdate, SessionID: id,
+		Data: protocol.JSON(protocol.SessionUpdate{Model: &model})})
+	if response.Error == nil || response.Error.Code != protocol.CodeBusy {
+		t.Fatalf("running Desktop model change should remain blocked: %+v", response)
+	}
+	assertACPDidNotStart(t, started)
+}
+
+func TestDesktopMetadataPublicationSurvivesPartialUsage(t *testing.T) {
+	manager, _ := newRoutingACPManager(t)
+	d := &daemon{acp: manager, pending: newEventQueue(io.Discard)}
+	now := time.Now().UTC()
+	const id = "mode-changed-on-pc"
+	d.desktopCatalog.Store(id, protocol.SessionSummary{
+		ID: id, Engine: protocol.EngineDesktop, Status: protocol.StatusRunning,
+		Title: "Original title", Mode: "default", ApprovalPolicy: protocol.ApprovalAsk, CreatedAt: now.Add(-time.Hour),
+	})
+	d.publishDesktopSummary(protocol.SessionSummary{
+		ID: id, Status: protocol.StatusRunning, Mode: "auto", Title: "Renamed on PC", UpdatedAt: now,
+	})
+	d.publishDesktopSummary(protocol.SessionSummary{
+		ID: id, Status: protocol.StatusRunning, UpdatedAt: now.Add(-time.Millisecond),
+		Usage: &protocol.SessionUsage{TurnCount: 2},
+	})
+	for i := 0; i < 2; i++ {
+		event, ok := d.pending.pop()
+		if !ok || event.Method != protocol.MethodSessionStatus {
+			t.Fatalf("missing Desktop session status: %+v", event)
+		}
+		var published protocol.SessionSummary
+		if err := json.Unmarshal(event.Data, &published); err != nil {
+			t.Fatal(err)
+		}
+		if published.Mode != "auto" || published.ApprovalPolicy != protocol.ApprovalAuto || published.Title != "Renamed on PC" || !published.UpdatedAt.Equal(now) {
+			t.Fatalf("published stale Desktop controls: %+v", published)
+		}
+		if i == 1 && (published.Usage == nil || published.Usage.TurnCount != 2) {
+			t.Fatalf("partial usage was not published: %+v", published)
+		}
+	}
+}
+
 func TestNativeDesktopSessionUpdatesControlsWithoutACP(t *testing.T) {
 	const id, title, followup = "native-controls", "Renamed from phone", "Follow-up from phone"
 	const extraHighModel = "MODEL_PLACEHOLDER_M402"

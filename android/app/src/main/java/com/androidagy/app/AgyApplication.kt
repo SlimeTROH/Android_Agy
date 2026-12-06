@@ -2,7 +2,6 @@ package com.androidagy.app
 
 import android.app.Application
 import androidx.core.content.edit
-import com.androidagy.app.data.files.DownloadTaskStatus
 import com.androidagy.app.data.files.FileDownloadManager
 import com.androidagy.app.data.repository.HostRepository
 import com.androidagy.app.service.AgyMonitorService
@@ -12,9 +11,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
 
 data class AppSettings(
     val backgroundEnabled: Boolean = false,
@@ -33,9 +29,6 @@ class AgyApplication : Application() {
     lateinit var downloadManager: FileDownloadManager
         private set
 
-    private var interactive = false
-    private var foregroundMonitor = false
-
     override fun onCreate() {
         super.onCreate()
         AgyMonitorService.prepareNotificationChannels(this)
@@ -45,13 +38,9 @@ class AgyApplication : Application() {
                 ?: ThemeChoice.System,
         )
         repository = HostRepository(this, scope)
+        repository.setMonitoringEnabled(true)
         downloadManager = FileDownloadManager(this)
-        scope.launch {
-            downloadManager.tasks.map { tasks -> tasks.any { it.status == DownloadTaskStatus.STAGING } }
-                .distinctUntilChanged().collect { reconcileConnections() }
-        }
         refreshNotificationPermission()
-        reconcileConnections()
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
@@ -64,21 +53,10 @@ class AgyApplication : Application() {
     }
 
     fun setInteractive(value: Boolean) {
-        interactive = value
-        reconcileConnections()
-    }
-
-    fun setForegroundMonitor(value: Boolean) {
-        foregroundMonitor = value
-        reconcileConnections()
+        if (value) repository.onForegroundResume()
     }
 
     fun refreshNotificationPermission() {
         currentNotificationPermission.value = AgyMonitorService.notificationsAllowed(this)
-    }
-
-    private fun reconcileConnections() {
-        val staging = downloadManager.tasks.value.any { it.status == DownloadTaskStatus.STAGING }
-        repository.setMonitoringEnabled(interactive || foregroundMonitor || staging)
     }
 }

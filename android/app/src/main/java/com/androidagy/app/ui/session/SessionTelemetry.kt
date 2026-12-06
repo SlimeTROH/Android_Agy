@@ -48,11 +48,12 @@ import kotlinx.coroutines.CancellationException
  * Ultra-slim single-line telemetry ribbon under the chat top bar.
  */
 @Composable
-internal fun SessionUsageBar(metrics: UsageMetrics?, onClick: () -> Unit) {
-    val rate = UsageDisplay.rate(metrics?.tokensPerSecond)
-    val context = UsageDisplay.context(metrics)
-    val cache = UsageDisplay.percent(metrics?.cacheHitPercent)
-    val ratio = UsageDisplay.contextRatio(metrics)
+internal fun SessionUsageBar(usage: SessionUsage?, onClick: () -> Unit) {
+    val latest = usage?.latest
+    val rate = UsageDisplay.rate(latest?.tokensPerSecond)
+    val context = UsageDisplay.context(latest)
+    val cache = UsageDisplay.percent(UsageDisplay.overallCacheHitPercent(usage))
+    val ratio = UsageDisplay.contextRatio(latest)
     if (rate == null && context == null && cache == null) return
 
     val colors = MaterialTheme.colorScheme
@@ -111,6 +112,7 @@ internal fun SessionUsageBar(metrics: UsageMetrics?, onClick: () -> Unit) {
 internal fun UsageDetailsSheet(usage: SessionUsage?, loadQuota: (suspend () -> QuotaSummary)?, onDismiss: () -> Unit) {
     val latest = usage?.latest
     val total = usage?.cumulative
+    val overallCache = UsageDisplay.percent(UsageDisplay.overallCacheHitPercent(usage))
     val colors = MaterialTheme.colorScheme
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -126,7 +128,7 @@ internal fun UsageDetailsSheet(usage: SessionUsage?, loadQuota: (suspend () -> Q
             // Quick stat tiles
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatTile("输出速率", UsageDisplay.rate(latest?.tokensPerSecond) ?: "—", Modifier.weight(1f))
-                StatTile("缓存命中", UsageDisplay.percent(latest?.cacheHitPercent) ?: "—", Modifier.weight(1f))
+                StatTile("缓存命中", overallCache ?: "—", Modifier.weight(1f))
                 StatTile("轮次", usage?.turnCount?.toString() ?: "—", Modifier.weight(0.75f))
             }
 
@@ -135,6 +137,7 @@ internal fun UsageDetailsSheet(usage: SessionUsage?, loadQuota: (suspend () -> Q
                     Text("最新一轮", style = MaterialTheme.typography.titleSmall)
                     UsageRow("耗时", UsageDisplay.duration(latest?.durationMs))
                     UsageRow("上下文 / 窗口上限", UsageDisplay.context(latest))
+                    UsageRow("本轮缓存命中", UsageDisplay.percent(latest?.cacheHitPercent))
                     TokenRows(latest)
                 }
             }
@@ -142,6 +145,7 @@ internal fun UsageDetailsSheet(usage: SessionUsage?, loadQuota: (suspend () -> Q
             Surface(shape = RoundedCornerShape(14.dp), color = colors.surfaceContainerLow) {
                 Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("本会话累计", style = MaterialTheme.typography.titleSmall)
+                    UsageRow("整体缓存命中", overallCache)
                     TokenRows(total)
                 }
             }

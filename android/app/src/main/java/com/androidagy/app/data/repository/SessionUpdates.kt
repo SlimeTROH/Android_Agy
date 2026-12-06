@@ -103,6 +103,14 @@ internal fun SessionState.applyTimelineEvent(event: TimelineEvent): SessionState
         liveUsage = if (phaseChanged) null else liveUsage)
 }
 
+internal fun SessionState.finishLocalSend(id: String, status: String?): SessionState {
+    fun List<TimelineEvent>.update(): List<TimelineEvent> = map { event ->
+        if (event.localSendId != id || !event.awaitingUserEcho || status == null && event.status == "queued") event
+        else event.copy(status = status)
+    }
+    return copy(timeline = timeline.update(), rawHistory = rawHistory.update(), recent = recent.update())
+}
+
 // Preserve only fields already observed in the same live turn.
 private fun mergeSample(previous: UsageMetrics?, next: UsageMetrics): UsageMetrics = if (previous == null) next else next.copy(
     inputTokens = next.inputTokens ?: previous.inputTokens,

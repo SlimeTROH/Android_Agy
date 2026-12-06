@@ -98,11 +98,7 @@ func (d *daemon) mergeSession(desktopRow, acpRow protocol.SessionSummary) protoc
 			desktopRow.Mode = "default"
 		}
 		desktopRow.AvailableModes = desktop.AvailableModes()
-		if desktopRow.Mode == "turbo" {
-			desktopRow.ApprovalPolicy = protocol.ApprovalAuto
-		} else {
-			desktopRow.ApprovalPolicy = protocol.ApprovalAsk
-		}
+		desktopRow.ApprovalPolicy = desktop.ApprovalForMode(desktopRow.Mode)
 		if selected := d.desktopModel(desktopRow.ID); selected.model.ID != "" {
 			desktopRow.Model = selected.model.ID
 			desktopRow.ModelName = selected.model.Name
@@ -339,12 +335,18 @@ func (d *daemon) pendingDesktopInteractions(ctx context.Context, session protoco
 }
 
 func (d *daemon) update(ctx context.Context, current unifiedSession, input protocol.SessionUpdate, desktopRunning bool) (protocol.SessionSummary, error) {
-	if desktopRunning {
-		return protocol.SessionSummary{}, failure(protocol.CodeBusy, "session is running in Antigravity Desktop")
-	}
 	summary := d.mergeSession(current.desktop, current.acp)
 	acpRunning := d.acp.IsRunning(summary.ID)
-	if current.useNativeDesktop(acpRunning) {
+	native := current.useNativeDesktop(acpRunning)
+	if desktopRunning {
+		// The preset is a Desktop annotation and can be changed between steps.
+		presetOnly := (input.Mode != nil || input.ApprovalPolicy != nil) &&
+			input.Title == nil && input.Archived == nil && input.Model == nil && input.Effort == nil
+		if !native || !presetOnly {
+			return protocol.SessionSummary{}, failure(protocol.CodeBusy, "session is running in Antigravity Desktop")
+		}
+	}
+	if native {
 		return d.updateDesktop(ctx, current.desktop, summary, input)
 	}
 	if current.desktop.ID != "" && !acpRunning && d.desktop.Health(ctx) == nil {
@@ -427,7 +429,7 @@ func (d *daemon) updateDesktop(ctx context.Context, native, summary protocol.Ses
 		if err := d.desktop.SetPermissionPreset(ctx, native.ID, mode); err != nil {
 			return d.mergeSession(native, protocol.SessionSummary{}), err
 		}
-		native.Mode = mode
+		native.Mode, native.ApprovalPolicy = mode, desktop.ApprovalForMode(mode)
 		d.desktopCatalog.Store(native.ID, native)
 	}
 	if input.Model != nil || input.Effort != nil {

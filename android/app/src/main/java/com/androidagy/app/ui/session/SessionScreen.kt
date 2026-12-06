@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ScreenshotMonitor
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.Button
@@ -93,6 +94,7 @@ import com.androidagy.app.data.protocol.AskQuestionAnswer
 import com.androidagy.app.data.protocol.AttachmentRef
 import com.androidagy.app.data.protocol.CommandInfo
 import com.androidagy.app.data.protocol.FilesListResponse
+import com.androidagy.app.data.protocol.HostScreenshotResponse
 import com.androidagy.app.data.protocol.ModelInfo
 import com.androidagy.app.data.protocol.QuotaSummary
 import com.androidagy.app.data.protocol.SessionSummary
@@ -104,6 +106,7 @@ import com.androidagy.app.ui.attachments.AttachmentPreviews
 import com.androidagy.app.ui.attachments.AttachmentUploader
 import com.androidagy.app.ui.attachments.rememberAttachmentDraft
 import com.androidagy.app.ui.downloads.DownloadsButton
+import com.androidagy.app.ui.preview.HostScreenshotDialog
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -123,6 +126,7 @@ fun SessionScreen(
     timeline: List<TimelineEvent>,
     pendingPermissions: List<TimelineEvent>,
     connected: Boolean,
+    silentReconnect: Boolean,
     busy: Boolean,
     loadingConfiguration: Boolean,
     loadingHistory: Boolean,
@@ -145,11 +149,13 @@ fun SessionScreen(
     listFiles: suspend (String?) -> FilesListResponse,
     downloadManager: FileDownloadManager,
     onDownloads: () -> Unit,
+    onCaptureScreenshot: suspend (Int) -> HostScreenshotResponse,
     stageFile: suspend (String) -> AttachmentRef,
     downloadFile: suspend (AttachmentRef, File, (Long, Long?) -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var sheet by rememberSaveable(session?.id) { mutableStateOf<SessionSheet?>(null) }
+    var screenshotOpen by rememberSaveable(hostId) { mutableStateOf(false) }
     var browserPath by rememberSaveable(session?.id) { mutableStateOf<String?>(null) }
     var filePath by rememberSaveable(session?.id) { mutableStateOf<String?>(null) }
     var fromBrowser by rememberSaveable(session?.id) { mutableStateOf(false) }
@@ -158,6 +164,8 @@ fun SessionScreen(
     val snackbar = remember { SnackbarHostState() }
     val canAct = connected && !busy && !configuring && session != null && session.status != Wire.DELETED
     val running = session?.status == Wire.RUNNING
+    val canConfigure = canAct && !loadingConfiguration
+    val canChangeMode = canConfigure && (!running || session?.engine == Wire.DESKTOP)
     val visibleTimeline = remember(timeline) { timeline.filter { it.isVisibleInTimeline() } }
     val pending = pendingPermissions.firstOrNull { !it.permissionId.isNullOrBlank() }
     val isAskQuestion = (pending?.data as? JsonObject).string("interactionKind") == "ask_question"
@@ -172,7 +180,8 @@ fun SessionScreen(
     }
 
     fun changeConfig(update: SessionUpdate, closeSheet: Boolean = false) {
-        if (!canAct || configuring || running || loadingConfiguration) return
+        val allowed = if (update.mode != null) canChangeMode else canConfigure && !running
+        if (!allowed || configuring) return
         configuring = true
         scope.launch {
             val failure = try {
@@ -260,6 +269,9 @@ fun SessionScreen(
                     },
                     actions = {
                         DownloadsButton(onDownloads)
+                        IconButton(enabled = connected, onClick = { screenshotOpen = true }) {
+                            Icon(Icons.Rounded.ScreenshotMonitor, contentDescription = "PC 实时截图", tint = colors.onSurfaceVariant)
+                        }
                         if (session != null) {
                             IconButton(
                                 enabled = connected && !busy,
@@ -285,7 +297,7 @@ fun SessionScreen(
                     },
                 )
                 if (session != null) {
-                    SessionUsageBar(session.usage?.latest) { sheet = SessionSheet.USAGE }
+                    SessionUsageBar(session.usage) { sheet = SessionSheet.USAGE }
                 } else {
                     HorizontalDivider(color = colors.outlineVariant, thickness = 0.5.dp)
                 }
@@ -297,7 +309,7 @@ fun SessionScreen(
                     sessionId = session.id,
                     canSend = canAct && (!running || session.engine == Wire.DESKTOP),
                     placeholderText = when {
-                        !connected -> "主机离线，恢复后可发送"
+                        !connected && !silentReconnect -> "主机离线，恢复后可发送"
                         session.status == Wire.DELETED -> "会话已删除"
                         running && session.engine == Wire.DESKTOP -> "任务运行中，可随时插队发消息…"
                         running -> "任务运行中…"
@@ -312,7 +324,7 @@ fun SessionScreen(
         },
     ) { insets ->
         Column(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
-            if (!connected && session != null) {
+            if (!connected && !silentReconnect && session != null) {
                 SessionNotice(text = "正在等待主机重新上线…")
             }
             if (error != null) {
@@ -369,7 +381,9 @@ fun SessionScreen(
         }
     }
 
-    if (pending != null && approvalVisible) {
+    if (screenshotOpen) {
+        HostScreenshotDialog(onCaptureScreenshot = onCaptureScreenshot, onDismiss = { screenshotOpen = false })
+    } else if (pending != null && approvalVisible) {
         val permissionId = requireNotNull(pending.permissionId)
         if (isAskQuestion) {
             AskQuestionSheet(
@@ -393,7 +407,8 @@ fun SessionScreen(
         when (sheet) {
             SessionSheet.CONTROLS -> SessionControlsSheet(
                 session = session,
-                canConfigure = canAct && !running && !loadingConfiguration,
+                canConfigure = canConfigure && !running,
+                canChangeMode = canChangeMode,
                 busy = configuring || loadingConfiguration,
                 onOpenModelPicker = { sheet = SessionSheet.MODEL },
                 onSelectEffort = { changeConfig(SessionUpdate(effort = it)) },
@@ -458,12 +473,13 @@ internal fun timelineItemKeys(events: List<TimelineEvent>): List<String> {
     val occurrences = mutableMapOf<String, Int>()
     return events.asReversed().map { event ->
         val identity = when {
+            event.localSendId != null -> "local:${event.localSendId}"
             event.toolCallId != null && (event.type == Wire.TOOL_CALL || event.type == Wire.TOOL_UPDATE) -> "tool:${event.toolCallId}"
             event.permissionId != null -> "permission:${event.type}:${event.permissionId}"
             event.stepIndex != null -> "step:${event.type}:${event.stepIndex}"
             else -> "time:${event.type}:${event.timestamp.orEmpty()}:${event.toolCallId.orEmpty()}"
         }
-        val base = "${event.engine}:$identity"
+        val base = if (event.localSendId != null) identity else "${event.engine}:$identity"
         val occurrence = occurrences.getOrDefault(base, 0)
         occurrences[base] = occurrence + 1
         "$base:$occurrence"
@@ -486,7 +502,9 @@ private fun TimelineList(
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val timeline = remember(sourceTimeline) { consolidateTaskChecklists(sourceTimeline) }
+    val timeline = remember(sourceTimeline, running) {
+        consolidateTaskChecklists(reconcileToolCallStatuses(sourceTimeline, running))
+    }
     var followsLatest by remember(sessionId) { mutableStateOf(true) }
     val nearLatest by remember {
         derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 56 }

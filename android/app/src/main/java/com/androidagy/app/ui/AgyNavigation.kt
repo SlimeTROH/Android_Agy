@@ -193,6 +193,7 @@ fun AgyNavigation(
                     hosts = hosts,
                     selectedHostId = activeId,
                     online = online,
+                    silentReconnect = active?.silentReconnect == true,
                     host = hostStatus,
                     sessions = sessions,
                     projects = active?.projects.orEmpty(),
@@ -200,11 +201,11 @@ fun AgyNavigation(
                     downloadCount = downloads.count { it.isInProgress },
                     firstPendingSessionId = firstPending?.event?.sessionId,
                     refreshing = actions[DASHBOARD] == true,
-                    error = errors[DASHBOARD] ?: active?.error,
+                    error = (errors[DASHBOARD] ?: active?.error).takeUnless { active?.silentReconnect == true },
                     backgroundEnabled = settings.backgroundEnabled,
                     theme = settings.theme,
                     notificationAllowed = notificationAllowed,
-                    diagnosticMessage = errors[SETTINGS] ?: diagnosticMessage ?: active?.error,
+                    diagnosticMessage = errors[SETTINGS] ?: diagnosticMessage ?: active?.error?.takeUnless { active.silentReconnect },
                     onHostSelected = { id -> operation(DASHBOARD, "切换主机失败") {
                         repository.selectHost(id)
                         diagnosticMessage = null
@@ -275,7 +276,7 @@ fun AgyNavigation(
                         operation(PAIR, "配对失败") {
                             val qr = request.rawQr
                             if (qr != null) repository.pairQr(qr, request.deviceName)
-                            else repository.pair(request.origin, requireNotNull(request.pairCode), request.deviceName, request.tlsPin)
+                            else repository.pair(request.origin, requireNotNull(request.pairCode), request.deviceName, request.tlsPin, request.e2eeKey)
                             val firstPairing = nav.previousBackStackEntry == null
                             nav.navigate(DASHBOARD) {
                                 if (firstPairing) popUpTo(PAIR) { inclusive = true } else popUpTo(DASHBOARD)
@@ -436,6 +437,7 @@ fun AgyNavigation(
                     timeline = session?.timeline.orEmpty(),
                     pendingPermissions = session?.pending.orEmpty(),
                     connected = connected,
+                    silentReconnect = host?.silentReconnect == true,
                     busy = actions[key] == true,
                     loadingConfiguration = loadingSession && session?.summary?.availableModes == null,
                     loadingHistory = loadingSession || session?.loadingHistory == true ||
@@ -449,7 +451,7 @@ fun AgyNavigation(
                         attempt(olderKey, "读取更早记录失败") { loaded = repository.loadOlderHistory(hostId, sessionId) }
                         loaded
                     },
-                    error = errors[key] ?: errors[olderKey] ?: host?.error,
+                    error = (errors[key] ?: errors[olderKey] ?: host?.error).takeUnless { host?.silentReconnect == true },
                     onBack = { nav.popBackStack() },
                     onRetry = {
                         errors.remove(olderKey)
@@ -472,6 +474,7 @@ fun AgyNavigation(
                     listFiles = { path -> repository.listFiles(hostId, sessionId, path) },
                     downloadManager = downloadManager,
                     onDownloads = ::openDownloads,
+                    onCaptureScreenshot = { display -> repository.captureHostScreenshot(hostId, display) },
                     stageFile = { path -> repository.stageFile(hostId, sessionId, path) },
                     downloadFile = { attachment, file, progress -> repository.downloadClientAttachment(hostId, attachment, file, progress) },
                 )

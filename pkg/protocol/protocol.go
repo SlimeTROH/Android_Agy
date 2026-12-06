@@ -13,8 +13,12 @@ import (
 const Version = 1
 
 const MaxFrameBytes = 2 << 20
+const MaxEncryptedPlaintextBytes = MaxFrameBytes*3/4 - 8192
 
 const MaxAttachmentBytes = 20 << 20
+const MaxEncryptedAttachmentBytes = MaxAttachmentBytes + 64
+const EncryptedAttachmentName = "encrypted.bin"
+const EncryptedAttachmentMIME = "application/octet-stream"
 
 const (
 	HeaderHostID        = "X-AGY-Host-ID"
@@ -49,9 +53,11 @@ const (
 	MethodFilesDownload       = "files.download"
 	MethodQuotaGet            = "quota.get"
 	MethodHostStatus          = "host.status"
+	MethodHostScreenshot      = "host.screenshot"
 	MethodTimelineEvent       = "timeline.event"
 	MethodSessionStatus       = "session.status"
 	MethodEventsReplay        = "events.replay"
+	MethodEncryptedFrame      = "e2ee.frame"
 )
 
 const (
@@ -86,6 +92,15 @@ type Envelope struct {
 type WireError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+type EncryptedInner struct {
+	Method    string          `json:"method"`
+	SessionID string          `json:"sessionId,omitempty"`
+	ReqID     string          `json:"reqId,omitempty"`
+	Dir       string          `json:"dir"`
+	Data      json.RawMessage `json:"data,omitempty"`
+	Error     *WireError      `json:"error,omitempty"`
 }
 
 // JSON packages a wire payload whose fields are JSON-serializable by definition.
@@ -276,6 +291,23 @@ type HostStatus struct {
 	Engines []EngineStatus `json:"engines"`
 }
 
+type HostScreenshotRequest struct {
+	Display  int `json:"display,omitempty"`
+	MaxWidth int `json:"maxWidth,omitempty"`
+	Quality  int `json:"quality,omitempty"`
+}
+
+type HostScreenshotResponse struct {
+	MimeType     string    `json:"mimeType"`
+	Width        int       `json:"width"`
+	Height       int       `json:"height"`
+	Display      int       `json:"display"`
+	DisplayCount int       `json:"displayCount"`
+	SizeBytes    int       `json:"sizeBytes"`
+	CapturedAt   time.Time `json:"capturedAt"`
+	DataBase64   string    `json:"dataBase64"`
+}
+
 type ModelInfo struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
@@ -356,13 +388,14 @@ const (
 )
 
 type AttachmentRef struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	MimeType    string `json:"mimeType"`
-	Size        int64  `json:"size"`
-	Kind        string `json:"kind"`
-	LocalPath   string `json:"localPath,omitempty"`
-	DownloadURL string `json:"downloadUrl,omitempty"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	MimeType         string `json:"mimeType"`
+	Size             int64  `json:"size"`
+	Kind             string `json:"kind"`
+	LocalPath        string `json:"localPath,omitempty"`
+	DownloadURL      string `json:"downloadUrl,omitempty"`
+	CiphertextSHA256 string `json:"ciphertextSha256,omitempty"`
 }
 
 type UserMessageData struct {
@@ -482,6 +515,7 @@ type PairingQR struct {
 	HostID    string    `json:"hostId"`
 	HostName  string    `json:"hostName,omitempty"`
 	TLSPin    string    `json:"tlsPin,omitempty"`
+	E2EEKey   string    `json:"e2eeKey,omitempty"`
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 
@@ -497,6 +531,9 @@ func (qr PairingQR) URI() string {
 	}
 	if qr.TLSPin != "" {
 		query.Set("tlsPin", qr.TLSPin)
+	}
+	if qr.E2EEKey != "" {
+		query.Set("e2eeKey", qr.E2EEKey)
 	}
 	return (&url.URL{Scheme: "agy-pair", Host: "v1", RawQuery: query.Encode()}).String()
 }

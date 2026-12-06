@@ -105,6 +105,7 @@ fun DashboardScreen(
     hosts: List<HostChoice>,
     selectedHostId: String?,
     online: Boolean,
+    silentReconnect: Boolean,
     host: HostStatus?,
     sessions: List<SessionSummary>,
     projects: List<ProjectInfo>,
@@ -145,6 +146,7 @@ fun DashboardScreen(
     var delete by remember(selectedHostId) { mutableStateOf<SessionSummary?>(null) }
 
     val selected = hosts.firstOrNull { it.id == selectedHostId }
+    val indicatedOnline = online || silentReconnect && host?.host?.online == true
     val activeSessions = remember(sessions) { sessions.filterNot { it.status == "deleted" } }
     val projectGroups = remember(projects, activeSessions) { SessionProjects.groups(projects, activeSessions) }
     val namedProjects = remember(projectGroups) { projectGroups.filter { it.project != null } }
@@ -204,7 +206,7 @@ fun DashboardScreen(
                             )
                             HostStatusPill(
                                 host = selected,
-                                online = online,
+                                online = indicatedOnline,
                                 onClick = { hostSheetOpen = true },
                             )
                         }
@@ -377,6 +379,7 @@ fun DashboardScreen(
                                 title = when {
                                     refreshing -> "正在同步对话…"
                                     selected == null -> "尚未连接电脑主机"
+                                    silentReconnect -> "正在获取对话…"
                                     !online -> "电脑主机当前离线"
                                     runningOnly -> "当前没有运行中的任务"
                                     query.isNotEmpty() -> "未找到匹配的对话"
@@ -384,6 +387,7 @@ fun DashboardScreen(
                                 },
                                 subtitle = when {
                                     selected == null -> "前往「主机」页扫码配对电脑端 Antigravity"
+                                    silentReconnect -> "已保存的对话会自动同步"
                                     !online -> "确认电脑已打开 Antigravity（插件会自动连线）"
                                     else -> "点击右下角按钮立即发起新对话"
                                 },
@@ -439,7 +443,11 @@ fun DashboardScreen(
                     if (namedProjects.isEmpty() && (ungroupedGroup == null || ungroupedGroup.sessions.isEmpty())) {
                         item("empty-projects") {
                             EmptyStateCard(
-                                title = if (online) "暂无工作区项目" else "等待主机上线",
+                                title = when {
+                                    silentReconnect -> "正在获取工作区项目…"
+                                    online -> "暂无工作区项目"
+                                    else -> "等待主机上线"
+                                },
                                 subtitle = "电脑上打开过的 Antigravity 项目会自动出现在这里",
                             )
                         }
@@ -506,7 +514,7 @@ fun DashboardScreen(
                 hosts = hosts,
                 selectedHostId = selectedHostId,
                 host = host,
-                online = online,
+                online = indicatedOnline,
                 backgroundEnabled = backgroundEnabled,
                 theme = theme,
                 notificationAllowed = notificationAllowed,
@@ -529,7 +537,7 @@ fun DashboardScreen(
         HostQuickSwitcherSheet(
             hosts = hosts,
             selectedHostId = selectedHostId,
-            online = online,
+            online = indicatedOnline,
             onSelect = { id ->
                 hostSheetOpen = false
                 onHostSelected(id)
@@ -582,7 +590,10 @@ private fun HostStatusPill(host: HostChoice?, online: Boolean, onClick: () -> Un
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Canvas(Modifier.size(7.dp)) { drawCircle(dotColor) }
-            if (host?.tlsPinned == true) {
+            if (host?.e2eeEnabled == true) {
+                Icon(Icons.Rounded.Lock, contentDescription = "端到端加密", tint = colors.primary, modifier = Modifier.size(11.dp))
+                Text("E2EE", style = MaterialTheme.typography.labelSmall, color = colors.primary)
+            } else if (host?.tlsPinned == true) {
                 Icon(Icons.Rounded.Lock, contentDescription = "TLS 加密", tint = colors.primary, modifier = Modifier.size(11.dp))
             }
             Text(
@@ -635,7 +646,11 @@ private fun HostQuickSwitcherSheet(
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                         Text(item.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        if (item.tlsPinned) Icon(Icons.Rounded.Lock, contentDescription = null, tint = colors.primary, modifier = Modifier.size(12.dp))
+                                        if (item.e2eeEnabled) {
+                                            Text("端到端加密", style = MaterialTheme.typography.labelSmall, color = colors.primary)
+                                        } else if (item.tlsPinned) {
+                                            Icon(Icons.Rounded.Lock, contentDescription = "TLS 加密", tint = colors.primary, modifier = Modifier.size(12.dp))
+                                        }
                                     }
                                     Text(item.origin, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }

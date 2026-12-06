@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import com.androidagy.app.data.protocol.ProtocolJson
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.Wire
+import com.androidagy.app.data.repository.isUnconfirmedUserMessage
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -91,7 +92,8 @@ internal fun consolidateTaskChecklists(timeline: List<TimelineEvent>): List<Time
     var anchor: Int? = null
     var sessionId: String? = null
     for (event in timeline) {
-        if (event.sessionId != sessionId || event.type == Wire.USER_MESSAGE || event.type == Wire.DONE) {
+        val startedTurn = event.type == Wire.USER_MESSAGE && !event.isUnconfirmedUserMessage()
+        if (event.sessionId != sessionId || startedTurn || event.type == Wire.DONE) {
             anchor = null
             sessionId = event.sessionId
         }

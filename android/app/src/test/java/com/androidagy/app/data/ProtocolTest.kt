@@ -4,6 +4,8 @@ import com.androidagy.app.data.network.RelayAddresses
 import com.androidagy.app.data.network.TlsPinning
 import com.androidagy.app.data.protocol.AskQuestionAnswer
 import com.androidagy.app.data.protocol.Envelope
+import com.androidagy.app.data.protocol.HostScreenshotRequest
+import com.androidagy.app.data.protocol.HostScreenshotResponse
 import com.androidagy.app.data.protocol.PairClaimRequest
 import com.androidagy.app.data.protocol.PairQrParser
 import com.androidagy.app.data.protocol.PermissionRespond
@@ -25,6 +27,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProtocolTest {
+    @Test
+    fun decodesHostScreenshotAndOmitsDefaultCaptureOptions() {
+        assertEquals("host.screenshot", Wire.HOST_SCREENSHOT)
+        assertEquals("{}", ProtocolJson.encodeToString(HostScreenshotRequest()))
+        assertEquals("""{"display":1}""", ProtocolJson.encodeToString(HostScreenshotRequest(display = 1)))
+
+        val screenshot = ProtocolJson.decodeFromString<HostScreenshotResponse>(
+            """{"mimeType":"image/jpeg","width":1600,"height":900,"display":1,"displayCount":2,
+                "sizeBytes":3,"capturedAt":"2026-12-06T10:00:00Z","dataBase64":"AQID"}""",
+        )
+        assertEquals(HostScreenshotResponse("image/jpeg", 1600, 900, 1, 2, 3, "2026-12-06T10:00:00Z", "AQID"), screenshot)
+    }
+
     @Test
     fun permissionResponsesCarryQuestionAnswersAndRemainCompatibleWithApprovals() {
         val response = PermissionRespond("desktop:trajectory:7", Wire.ALLOW_ONCE, listOf(

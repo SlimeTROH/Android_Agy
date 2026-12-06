@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/androidagy/androidagy/pkg/e2ee"
 	"github.com/androidagy/androidagy/pkg/protocol"
 	"github.com/gorilla/websocket"
 )
@@ -97,6 +98,7 @@ func (q *eventQueue) restore(event protocol.Envelope) {
 
 type remoteHost struct {
 	id            identity
+	key           []byte
 	name          string
 	enrollmentKey string
 	socketURL     string
@@ -108,6 +110,46 @@ type remoteHost struct {
 	errors        io.Writer
 	online        atomic.Bool
 	commands      sync.WaitGroup
+	seenRequests  map[string]struct{}
+	requestIDs    []string
+	requestIndex  int
+}
+
+// Only the WebSocket reader adds request IDs. Keep duplicates out across
+// reconnects even though Relay assigns a new outer ID each time.
+func (host *remoteHost) acceptRequest(id string) bool {
+	const replayWindow = 32768
+	if _, seen := host.seenRequests[id]; seen {
+		return false
+	}
+	if host.seenRequests == nil {
+		host.seenRequests = make(map[string]struct{})
+	}
+	host.seenRequests[id] = struct{}{}
+	if len(host.requestIDs) < replayWindow {
+		host.requestIDs = append(host.requestIDs, id)
+	} else {
+		delete(host.seenRequests, host.requestIDs[host.requestIndex])
+		host.requestIDs[host.requestIndex] = id
+		host.requestIndex = (host.requestIndex + 1) % replayWindow
+	}
+	return true
+}
+
+func (host *remoteHost) sealResponse(request protocol.Envelope, inner protocol.EncryptedInner, response protocol.Envelope) protocol.Envelope {
+	data := protocol.EncryptedInner{Method: inner.Method, SessionID: inner.SessionID, ReqID: inner.ReqID,
+		Dir: e2ee.HostToClient, Data: response.Data, Error: response.Error}
+	sealed, err := e2ee.SealFrame(host.key, host.id.ID, protocol.TypeResponse, data)
+	if err != nil {
+		data.Data = nil
+		data.Error = &protocol.WireError{Code: protocol.CodePayloadTooLarge, Message: "response exceeds the encrypted frame limit"}
+		sealed, err = e2ee.SealFrame(host.key, host.id.ID, protocol.TypeResponse, data)
+		if err != nil {
+			return protocol.Failure(request, protocol.CodeInternal, "could not encrypt response")
+		}
+	}
+	sealed.ID = request.ID
+	return sealed
 }
 
 func (host *remoteHost) headers() http.Header {
@@ -124,7 +166,7 @@ func (host *remoteHost) headers() http.Header {
 			break
 		}
 	}
-	if validName {
+	if validName && len(host.key) == 0 {
 		headers.Set(protocol.HeaderHostName, host.name)
 	}
 	return headers
@@ -197,6 +239,27 @@ func (host *remoteHost) connected(parent context.Context, conn *websocket.Conn) 
 		if request.Type != protocol.TypeRequest || request.Version != protocol.Version || request.ID == "" {
 			continue
 		}
+		inner, err := e2ee.OpenFrame(host.key, request, "")
+		if request.HostID != host.id.ID || err != nil || len(inner.ReqID) > 128 ||
+			len(inner.SessionID) > 256 || len(inner.Method) > 128 {
+			request.SessionID = ""
+			select {
+			case responses <- protocol.Failure(request, protocol.CodeForbidden, "end-to-end encryption is required"):
+			case <-ctx.Done():
+				return <-writerDone
+			}
+			continue
+		}
+		if !host.acceptRequest(inner.ReqID) {
+			select {
+			case responses <- host.sealResponse(request, inner, protocol.Failure(request, protocol.CodeConflict, "duplicate encrypted request")):
+			case <-ctx.Done():
+				return <-writerDone
+			}
+			continue
+		}
+		plain := protocol.Envelope{Version: protocol.Version, Type: protocol.TypeRequest, ID: inner.ReqID,
+			Method: inner.Method, HostID: host.id.ID, SessionID: inner.SessionID, Data: inner.Data}
 		select {
 		case workers <- struct{}{}:
 			host.commands.Add(1)
@@ -205,7 +268,7 @@ func (host *remoteHost) connected(parent context.Context, conn *websocket.Conn) 
 				defer func() { <-workers }()
 				requestCtx, stop := context.WithTimeout(ctx, 50*time.Second)
 				defer stop()
-				response := host.execute(requestCtx, request)
+				response := host.sealResponse(request, inner, host.execute(requestCtx, plain))
 				select {
 				case responses <- response:
 				case <-ctx.Done():
@@ -213,7 +276,7 @@ func (host *remoteHost) connected(parent context.Context, conn *websocket.Conn) 
 			}()
 		default:
 			select {
-			case responses <- protocol.Failure(request, protocol.CodeBusy, "bridge command limit reached"):
+			case responses <- host.sealResponse(request, inner, protocol.Failure(request, protocol.CodeBusy, "bridge command limit reached")):
 			case <-ctx.Done():
 				return <-writerDone
 			}
@@ -251,7 +314,14 @@ func (host *remoteHost) writeLoop(ctx context.Context, conn *websocket.Conn, res
 			}
 		case <-host.pending.ready:
 			if event, ok := host.pending.pop(); ok {
-				if err := write(event); err != nil {
+				sealed, err := e2ee.SealFrame(host.key, host.id.ID, protocol.TypeEvent, protocol.EncryptedInner{
+					Method: event.Method, SessionID: event.SessionID, Dir: e2ee.HostToClient, Data: event.Data,
+				})
+				if err != nil {
+					fmt.Fprintln(host.errors, "Bridge could not encrypt event")
+					continue
+				}
+				if err := write(sealed); err != nil {
 					host.pending.restore(event)
 					return err
 				}

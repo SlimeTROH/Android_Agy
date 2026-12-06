@@ -33,6 +33,7 @@ func (t transcriptTokens) reported() usage.ReportedTokens {
 type transcriptUsage struct {
 	turnIndex     *int64
 	turn          usage.ReportedTokens
+	turnPrompt    int64
 	prompt        *protocol.UsageMetrics
 	promptModel   string
 	finished      *protocol.SessionUsage
@@ -45,10 +46,11 @@ func (u *transcriptUsage) add(step transcriptStep) {
 	switch step.Type {
 	case "USER_INPUT":
 		if completed := u.current(false); completed != nil {
-			u.finished = usage.Accumulate(u.finished, completed)
+			u.finished = usage.AccumulateWithPromptTokens(u.finished, completed, u.turnPrompt)
 			u.finishedModel = u.promptModel
 		}
 		u.turnIndex, u.turn, u.prompt = step.Index, usage.ReportedTokens{}, nil
+		u.turnPrompt = 0
 		u.promptModel = ""
 		u.timing = turnObservation{}
 	case "PLANNER_RESPONSE":
@@ -60,6 +62,7 @@ func (u *transcriptUsage) add(step transcriptStep) {
 		if metrics == nil {
 			return
 		}
+		u.turnPrompt += metrics.ContextTokens
 		if u.prompt == nil {
 			u.turn = reported
 		} else {
@@ -171,6 +174,7 @@ func (c *Client) readUsage(ctx context.Context, id string, active bool, observat
 	}
 	current := record.usage.current(active)
 	previous := record.usage.finished
+	promptTokens := record.usage.turnPrompt
 	model, promptModel, finishedModel := record.usage.model, record.usage.promptModel, record.usage.finishedModel
 	record.mu.Unlock()
 	info := c.describeModel(ctx, model)
@@ -181,13 +185,10 @@ func (c *Client) readUsage(ctx context.Context, id string, active bool, observat
 			promptModel = model
 		}
 		current.ContextWindow = c.ModelWindow(ctx, promptModel)
-		if !active {
-			snapshot = usage.Accumulate(previous, current)
-		} else {
-			snapshot = &protocol.SessionUsage{Latest: current}
-			if previous != nil {
-				snapshot.Cumulative, snapshot.TurnCount = previous.Cumulative, previous.TurnCount
-			}
+		snapshot = usage.AccumulateWithPromptTokens(previous, current, promptTokens)
+		if active {
+			// Preview the current usage without counting the turn as finished.
+			snapshot.TurnCount--
 		}
 	} else if previous != nil {
 		copy := *previous

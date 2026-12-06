@@ -1,6 +1,7 @@
 package com.androidagy.app.data.protocol
 
 import com.androidagy.app.data.network.RelayAddresses
+import com.androidagy.app.data.network.E2EECrypto
 import java.net.URI
 import java.net.URLDecoder
 import java.time.Instant
@@ -15,6 +16,7 @@ object PairQrParser {
         require(payload.pairToken.isNotBlank() && payload.hostId.isNotBlank()) { "二维码缺少主机或配对 Token" }
         require(runCatching { Instant.parse(payload.expiresAt) }.isSuccess) { "二维码有效期格式无效" }
         payload.tlsPin?.let { RelayAddresses.origin(payload.relayUrl, it) }
+        payload.e2eeKey?.let(E2EECrypto::validateKey)
         return payload
     }
 
@@ -41,6 +43,7 @@ object PairQrParser {
             expiresAt = required("expiresAt"),
             hostName = params["hostName"],
             tlsPin = params["tlsPin"],
+            e2eeKey = params["e2eeKey"],
         )
     }
 }

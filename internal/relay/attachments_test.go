@@ -12,8 +12,45 @@ import (
 	"testing"
 	"time"
 
+	"github.com/androidagy/androidagy/pkg/e2ee"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
+
+func TestFullSizeEncryptedBlobAndPerHostSlots(t *testing.T) {
+	server := startTestServer(t)
+	claim := pairPhone(t, server)
+	request := attachmentRequester(t, server)
+	blob, err := e2ee.SealBlob(make([]byte, 32), testHostID, e2ee.ClientToHost, make([]byte, protocol.MaxAttachmentBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{"Content-Type": protocol.EncryptedAttachmentMIME, "X-AGY-Filename": protocol.EncryptedAttachmentName}
+	_, result := request(http.MethodPost, "/api/v1/attachments", claim.DeviceToken, "", bytes.NewReader(blob), headers, http.StatusOK)
+	var ref protocol.AttachmentRef
+	if json.Unmarshal(result, &ref) != nil || ref.Name != protocol.EncryptedAttachmentName ||
+		ref.MimeType != protocol.EncryptedAttachmentMIME || ref.Size != int64(len(blob)) {
+		t.Fatal("Relay did not preserve opaque blob metadata")
+	}
+	request(http.MethodPost, "/api/v1/attachments", claim.DeviceToken, "", bytes.NewReader(blob), headers, http.StatusServiceUnavailable)
+	const otherHost = "other-encrypted-host"
+	otherSecret := strings.Repeat("y", 43)
+	testRequest(t, server, http.MethodPost, "/api/v1/pair/create", otherSecret, otherHost, testEnrollment,
+		protocol.PairCreateRequest{HostID: otherHost}, http.StatusOK, nil)
+	request(http.MethodGet, "/api/v1/attachments/"+ref.ID, otherSecret, otherHost, nil, nil, http.StatusNotFound)
+	_, downloaded := request(http.MethodGet, "/api/v1/attachments/"+ref.ID, testHostSecret, testHostID, nil, nil, http.StatusOK)
+	if !bytes.Equal(downloaded, blob) {
+		t.Fatal("Relay did not return the original ciphertext")
+	}
+	var store attachmentStore
+	for range hostAttachmentSlots {
+		if !store.reserve(testHostID, 1) {
+			t.Fatal("host attachment slot rejected before limit")
+		}
+	}
+	if store.reserve(testHostID, 1) || !store.reserve(otherHost, 1) {
+		t.Fatal("one host exhausted another host's quota")
+	}
+}
 
 func TestAttachmentAuthHostScopeAndSingleDownload(t *testing.T) {
 	server := startTestServer(t)
@@ -204,32 +241,44 @@ func TestHostAttachmentsAcceptMultipart(t *testing.T) {
 }
 
 func TestAttachmentSizeAndStagingQuota(t *testing.T) {
-	server := startTestServer(t)
-	claim := pairPhone(t, server)
 	directions := []struct {
-		name, path, token, hostID string
+		name, path string
+		host       bool
 	}{
-		{"device upload", "/api/v1/attachments", claim.DeviceToken, ""},
-		{"host upload", "/api/v1/host/attachments", testHostSecret, testHostID},
+		{"device upload", "/api/v1/attachments", false},
+		{"host upload", "/api/v1/host/attachments", true},
 	}
 	for _, direction := range directions {
 		t.Run(direction.name, func(t *testing.T) {
-			checkAttachmentSizes(t, server, direction.path, direction.token, direction.hostID)
+			server := startTestServer(t)
+			claim := pairPhone(t, server)
+			token, hostID := claim.DeviceToken, ""
+			if direction.host {
+				token, hostID = testHostSecret, testHostID
+			}
+			checkAttachmentSizes(t, server, direction.path, token, hostID)
 		})
 	}
 
 	var store attachmentStore
-	if !store.reserve(attachmentQuota) || store.reserve(1) {
+	for _, host := range []string{"host-a", "host-b", "host-c", "host-d"} {
+		if !store.reserve(host, hostAttachmentQuota) || store.reserve(host, 1) {
+			t.Fatal("in-flight bytes were not charged against the host quota")
+		}
+	}
+	if store.reserve("host-e", 1) {
 		t.Fatal("in-flight bytes were not charged against the relay quota")
 	}
-	store.release(attachmentQuota, nil)
+	for _, host := range []string{"host-a", "host-b", "host-c", "host-d"} {
+		store.release(host, hostAttachmentQuota, nil)
+	}
 	const size = 16
-	if !store.reserve(size) {
+	if !store.reserve(testHostID, size) {
 		t.Fatal("released upload did not free its quota")
 	}
 	now := time.Now()
 	file := &stagedAttachment{ref: protocol.AttachmentRef{ID: "sample", Size: size}, hostID: testHostID, expiresAt: now.Add(attachmentTTL)}
-	store.release(size, file)
+	store.release(testHostID, size, file)
 	if got, err := store.checkout(file.ref.ID, testHostID, deviceAttachment, now); got != file || err != nil {
 		t.Fatalf("checkout: %v, %v", got, err)
 	}
@@ -241,14 +290,14 @@ func TestAttachmentSizeAndStagingQuota(t *testing.T) {
 	if len(store.files) != 0 || store.used != 0 {
 		t.Fatalf("expired attachment retained: %v, %d bytes", store.files, store.used)
 	}
-	if !store.reserve(attachmentQuota) {
+	if !store.reserve(testHostID, hostAttachmentQuota) {
 		t.Fatal("expired upload did not free its quota")
 	}
 	delivered := &stagedAttachment{
-		ref: protocol.AttachmentRef{ID: "delivery", Size: attachmentQuota}, hostID: testHostID,
+		ref: protocol.AttachmentRef{ID: "delivery", Size: hostAttachmentQuota}, hostID: testHostID,
 		origin: hostAttachment, expiresAt: now.Add(hostAttachmentTTL),
 	}
-	store.release(attachmentQuota, delivered)
+	store.release(testHostID, hostAttachmentQuota, delivered)
 	for range 2 {
 		if got, err := store.checkout(delivered.ref.ID, testHostID, hostAttachment, now); got != delivered || err != nil {
 			t.Fatalf("reverse attachment checkout: %v, %v", got, err)
@@ -256,7 +305,7 @@ func TestAttachmentSizeAndStagingQuota(t *testing.T) {
 	}
 	store.complete(delivered, true)
 	store.expire(delivered.expiresAt)
-	if store.reserve(1) {
+	if store.reserve(testHostID, 1) {
 		t.Fatal("active reverse download was freed from quota at expiry")
 	}
 	if got, _ := store.checkout(delivered.ref.ID, testHostID, hostAttachment, delivered.expiresAt); got != nil {
@@ -277,9 +326,9 @@ func checkAttachmentSizes(t *testing.T, server *httptest.Server, path, token, ho
 		known  bool
 		status int
 	}{
-		{"at limit", protocol.MaxAttachmentBytes, true, http.StatusOK},
 		{"oversized known", protocol.MaxAttachmentBytes + 1, true, http.StatusRequestEntityTooLarge},
 		{"oversized streaming", protocol.MaxAttachmentBytes + 1, false, http.StatusRequestEntityTooLarge},
+		{"at limit", protocol.MaxAttachmentBytes, true, http.StatusOK},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request, _ := http.NewRequest(http.MethodPost, server.URL+path, io.LimitReader(zeroStream{}, test.size))

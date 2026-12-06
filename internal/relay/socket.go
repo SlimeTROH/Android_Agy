@@ -1,9 +1,11 @@
 package relay
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -226,6 +228,11 @@ func (s *Server) fromClient(p *peer, frame protocol.Envelope) {
 		p.enqueue(protocol.Failure(frame, protocol.CodeForbidden, "device is not paired to this host"))
 		return
 	}
+	if s.config.OpenEnrollment && (frame.Method != protocol.MethodEncryptedFrame && frame.Method != protocol.MethodEventsReplay ||
+		frame.SessionID != "" && !isOpaqueBucket(frame.SessionID)) {
+		p.enqueue(protocol.Failure(frame, protocol.CodeForbidden, "end-to-end encryption is required"))
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -260,6 +267,10 @@ func (s *Server) fromHost(p *peer, frame protocol.Envelope) {
 	if frame.Version != protocol.Version || frame.HostID != "" && frame.HostID != p.hostID {
 		return
 	}
+	if s.config.OpenEnrollment && (frame.Method != protocol.MethodEncryptedFrame ||
+		frame.SessionID != "" && !isOpaqueBucket(frame.SessionID)) {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.hosts[p.hostID]
@@ -284,7 +295,7 @@ func (s *Server) fromHost(p *peer, frame protocol.Envelope) {
 		pending.client.enqueue(frame)
 	case protocol.TypeEvent:
 		if frame.SessionID == "" || len(frame.SessionID) > 256 || frame.Error != nil ||
-			frame.Method != protocol.MethodTimelineEvent && frame.Method != protocol.MethodSessionStatus {
+			frame.Method != protocol.MethodTimelineEvent && frame.Method != protocol.MethodSessionStatus && frame.Method != protocol.MethodEncryptedFrame {
 			return
 		}
 		frame.ID = ""
@@ -294,6 +305,14 @@ func (s *Server) fromHost(p *peer, frame protocol.Envelope) {
 		s.retainLocked(state, frame)
 		s.broadcastLocked(frame)
 	}
+}
+
+func isOpaqueBucket(bucket string) bool {
+	if len(bucket) != 24 || !strings.HasPrefix(bucket, "b_") {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(bucket[2:])
+	return err == nil && len(decoded) == 16
 }
 
 func (s *Server) broadcastLocked(frame protocol.Envelope) {

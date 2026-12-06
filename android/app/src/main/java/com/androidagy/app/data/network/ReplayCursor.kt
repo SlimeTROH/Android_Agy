@@ -10,12 +10,16 @@ sealed interface SocketUpdate {
 }
 
 /** Applied sequence numbers are sparse and scoped to each session on this host. */
-internal class ReplayCursor(private val hostId: String) {
+internal class ReplayCursor(private val hostId: String, private val crypto: E2EECrypto? = null) {
     private val cursors = mutableMapOf<String, Long>()
+    private val realSessions = mutableMapOf<String, String>()
 
     @Synchronized
     fun track(sessionId: String) {
-        cursors.putIfAbsent(sessionId, 0L)
+        if (sessionId.isEmpty()) return
+        val bucket = crypto?.sessionBucket(sessionId) ?: sessionId
+        realSessions[bucket] = sessionId
+        cursors.putIfAbsent(bucket, 0L)
     }
 
     @Synchronized
@@ -25,9 +29,13 @@ internal class ReplayCursor(private val hostId: String) {
     fun highest(sessionId: String): Long = cursors[sessionId] ?: 0L
 
     @Synchronized
-    private fun advance(sessionId: String, seq: Long) {
-        cursors[sessionId] = maxOf(seq, highest(sessionId))
+    private fun advance(bucket: String, realId: String, seq: Long) {
+        realSessions[bucket] = realId
+        cursors[bucket] = maxOf(seq, highest(bucket))
     }
+
+    @Synchronized
+    private fun realId(bucket: String): String? = realSessions[bucket]
 
     @Synchronized
     private fun reset(sessionId: String) {
@@ -36,13 +44,23 @@ internal class ReplayCursor(private val hostId: String) {
 
     suspend fun live(frame: Envelope, apply: suspend (SocketUpdate) -> Unit) {
         if (frame.hostId != hostId || frame.v != Wire.VERSION || frame.type != Wire.EVENT) return
-        val sessionId = frame.sessionId
-        if (sessionId != null && frame.seq > 0) {
-            if (frame.seq <= highest(sessionId)) return
+        if (frame.method == Wire.HOST_STATUS && frame.sessionId == null && frame.seq == 0L && frame.error == null) {
             apply(SocketUpdate.Message(frame))
-            advance(sessionId, frame.seq)
-        } else if (frame.method == Wire.HOST_STATUS) {
-            apply(SocketUpdate.Message(frame))
+            return
+        }
+        val plain = if (crypto != null) {
+            val inner = crypto.openFrame(frame)
+            require(inner.method == Wire.TIMELINE_EVENT || inner.method == Wire.SESSION_STATUS) { "无效的加密事件" }
+            frame.copy(method = inner.method, sessionId = inner.sessionId, data = inner.data)
+        } else {
+            if (frame.method == Wire.ENCRYPTED_FRAME) throw java.io.IOException(E2EECrypto.PAIR_AGAIN)
+            frame
+        }
+        val bucket = frame.sessionId
+        val id = plain.sessionId
+        if (bucket != null && id != null && frame.seq > highest(bucket)) {
+            apply(SocketUpdate.Message(plain))
+            advance(bucket, id, frame.seq)
         }
     }
 
@@ -51,7 +69,8 @@ internal class ReplayCursor(private val hostId: String) {
         for (frame in response.events.filter { it.sessionId == sessionId && it.seq > 0 }.sortedBy(Envelope::seq)) {
             live(frame, apply)
         }
-        if (response.gap) apply(SocketUpdate.Gap(sessionId))
-        advance(sessionId, response.latestSeq)
+        val id = realId(sessionId) ?: sessionId.takeIf { crypto == null } ?: return
+        if (response.gap) apply(SocketUpdate.Gap(id))
+        advance(sessionId, id, response.latestSeq)
     }
 }

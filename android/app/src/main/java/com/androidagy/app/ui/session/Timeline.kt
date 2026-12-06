@@ -19,6 +19,7 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +45,7 @@ import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.UsageDisplay
 import com.androidagy.app.data.protocol.Wire
 import com.androidagy.app.data.repository.cleanUserPrompt
+import com.androidagy.app.data.repository.isUnconfirmedUserMessage
 import com.androidagy.app.ui.attachments.SentAttachment
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -72,6 +74,67 @@ internal fun TimelineEvent.isVisibleInTimeline(): Boolean = when (type) {
     Wire.STATUS_CHANGE -> !title.isNullOrBlank()
     Wire.PLAN_UPDATE -> taskChecklist() != null
     else -> true
+}
+
+private val toolProgressEvents = setOf(Wire.USER_MESSAGE, Wire.DONE, Wire.TEXT_DELTA, Wire.PLAN_UPDATE)
+
+private fun TimelineEvent.toolKey() = Triple(sessionId, engine, toolCallId)
+
+private fun TimelineEvent.isWorkingTool() = status == "pending" || status == "in_progress"
+
+private fun TimelineEvent.isFailedTool() = type == Wire.ERROR || status.equals("failed", true) || status.equals("error", true)
+
+internal fun reconcileToolCallStatuses(timeline: List<TimelineEvent>, running: Boolean): List<TimelineEvent> {
+    val updates = timeline.withIndex().filter { it.value.type == Wire.TOOL_UPDATE }
+    val keyedStatuses = updates.filter { !it.value.toolCallId.isNullOrBlank() && !it.value.status.isNullOrBlank() }
+        .associateBy { it.value.toolKey() }
+    val resultSteps = updates.mapNotNull { (_, event) ->
+        event.stepIndex?.let { Triple(event.sessionId, event.engine, it) }
+    }.toHashSet()
+    val assignedResults = hashSetOf<Int>()
+
+    return timeline.mapIndexed { index, call ->
+        if (call.type != Wire.TOOL_CALL || !call.isWorkingTool()) return@mapIndexed call
+
+        val update = keyedStatuses[call.toolKey()]?.takeIf { it.index > index }
+        if (update != null) return@mapIndexed call.copy(status = update.value.status)
+
+        // Desktop only keeps stepIndex on the first tool call in a planner batch.
+        val step = call.stepIndex ?: call.toolCallId?.takeIf { call.engine == Wire.DESKTOP }
+            ?.substringBeforeLast('.', missingDelimiterValue = "")?.toLongOrNull()
+        var advanced = false
+        var failed = false
+        for (nextIndex in index + 1 until timeline.size) {
+            val next = timeline[nextIndex]
+            if (next.sessionId != call.sessionId || step != null && step == next.stepIndex && next.engine == call.engine) continue
+            if (next.type in toolProgressEvents && !next.isUnconfirmedUserMessage()) {
+                advanced = true
+                break
+            }
+            if (next.type == Wire.TOOL_UPDATE) advanced = true
+            if (next.engine != call.engine || (next.type != Wire.TOOL_UPDATE && next.type != Wire.ERROR)) continue
+
+            // A Desktop failure can be reported both as a tool result and as an error card.
+            if (next.type == Wire.ERROR && next.stepIndex?.let { Triple(next.sessionId, next.engine, it) in resultSteps } == true) continue
+            val matches = if (next.toolCallId.isNullOrBlank()) {
+                next.title.isNullOrBlank() || next.title == call.title
+            } else next.toolCallId == call.toolCallId
+            if (!matches || next.isWorkingTool() || !assignedResults.add(nextIndex)) continue
+
+            // Unkeyed results follow their planner calls in order. Assign each
+            // only once so a failed result doesn't mark every sibling as failed.
+            advanced = true
+            failed = next.isFailedTool()
+            break
+        }
+
+        val status = when {
+            failed -> "failed"
+            advanced || !running -> "completed"
+            else -> call.status
+        }
+        if (status == call.status) call else call.copy(status = status)
+    }
 }
 
 @Composable
@@ -131,6 +194,7 @@ internal fun TimelineEntry(
 private fun UserMessage(event: TimelineEvent) {
     val colors = MaterialTheme.colorScheme
     val attachments = remember(event.data) { event.attachments }
+    val waiting = event.status == "pending" || event.status == "queued"
     Row(Modifier.fillMaxWidth().padding(start = 48.dp), horizontalArrangement = Arrangement.End) {
         Surface(
             shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp),
@@ -143,6 +207,16 @@ private fun UserMessage(event: TimelineEvent) {
                     Text(text, style = MaterialTheme.typography.bodyLarge)
                 }
                 attachments.forEach { SentAttachment(it) }
+                if (waiting) {
+                    val tint = colors.onPrimaryContainer.copy(alpha = 0.72f)
+                    Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Schedule, contentDescription = null, modifier = Modifier.size(12.dp), tint = tint)
+                        Text("等待中", color = tint, style = MaterialTheme.typography.labelSmall)
+                    }
+                } else if (event.status == "failed") {
+                    Text("发送失败", Modifier.align(Alignment.End), color = colors.error, style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
     }

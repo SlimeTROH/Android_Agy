@@ -20,6 +20,7 @@ import (
 	"github.com/androidagy/androidagy/internal/bridge/acp"
 	"github.com/androidagy/androidagy/internal/bridge/desktop"
 	"github.com/androidagy/androidagy/internal/relay"
+	"github.com/androidagy/androidagy/pkg/e2ee"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
@@ -28,6 +29,7 @@ type Config struct {
 	Listen        string
 	PublicURL     string
 	RelayURL      string
+	RelayLink     string
 	RelayTLSPin   string
 	EnrollmentKey string
 	StateDir      string
@@ -42,25 +44,41 @@ type Config struct {
 }
 
 type identity struct {
-	ID     string `json:"id"`
-	Secret string `json:"secret"`
+	ID      string `json:"id"`
+	Secret  string `json:"secret"`
+	E2EEKey string `json:"e2eeKey,omitempty"`
 }
 
 type daemon struct {
-	acp            *acp.Manager
-	desktop        *desktop.Client
-	desktopHome    string
-	host           protocol.HostInfo
-	workspaces     []protocol.WorkspaceInfo
-	pending        *eventQueue
-	attachments    *attachmentDownloader
-	errors         io.Writer
-	desktopCatalog sync.Map
-	desktopModels  sync.Map
-	turns          turnOwnership
+	acp               *acp.Manager
+	desktop           *desktop.Client
+	desktopHome       string
+	host              protocol.HostInfo
+	workspaces        []protocol.WorkspaceInfo
+	pending           *eventQueue
+	attachments       *attachmentDownloader
+	errors            io.Writer
+	desktopCatalog    sync.Map
+	desktopModels     sync.Map
+	captureScreenshot func(protocol.HostScreenshotRequest) (protocol.HostScreenshotResponse, error)
+	turns             turnOwnership
 }
 
 func Run(ctx context.Context, cfg Config) error {
+	if cfg.RelayLink != "" {
+		link, err := protocol.ParseRelayLink(cfg.RelayLink)
+		if err != nil {
+			return err
+		}
+		cfg.Mode = "relay"
+		cfg.RelayURL = "ws" + strings.TrimPrefix(link.PublicURL, "http") + "/ws/host"
+		if link.TLSPin != "" {
+			cfg.RelayTLSPin = link.TLSPin
+		}
+		if link.EnrollmentKey != "" {
+			cfg.EnrollmentKey = link.EnrollmentKey
+		}
+	}
 	if cfg.Mode != "direct" && cfg.Mode != "relay" {
 		return fmt.Errorf("unknown bridge mode %q", cfg.Mode)
 	}
@@ -94,6 +112,10 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	id, err := loadIdentity(filepath.Join(cfg.StateDir, "host.json"))
+	if err != nil {
+		return err
+	}
+	key, err := e2ee.ParseKey(id.E2EEKey)
 	if err != nil {
 		return err
 	}
@@ -149,6 +171,7 @@ func Run(ctx context.Context, cfg Config) error {
 		errors:      cfg.ErrorOutput,
 	}
 	d.attachments.desktopHome = cfg.DesktopHome
+	d.attachments.key = key
 	d.attachments.client.Transport = relayTransport
 	d.acp, err = acp.New(acp.Config{
 		Command: cfg.ACPCommand, HomeDir: cfg.ACPHome, AppDataDir: "antigravity", Stderr: cfg.ErrorOutput,
@@ -159,6 +182,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	remote := &remoteHost{
 		id: id, name: cfg.Name, enrollmentKey: cfg.EnrollmentKey,
+		key:       key,
 		socketURL: socketURL, restURL: restURL, pending: d.pending,
 		tlsConfig: tlsConfig,
 		execute:   d.execute, output: cfg.Output, errors: cfg.ErrorOutput,
@@ -213,17 +237,24 @@ func loadIdentity(path string) (identity, error) {
 		if id.ID == "" || len(id.Secret) < 32 {
 			return id, errors.New("host identity is missing its ID or credential")
 		}
-		return id, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+		if id.E2EEKey != "" {
+			_, err := e2ee.ParseKey(id.E2EEKey)
+			return id, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return id, err
+	} else {
+		randomID, err := auth.NewSecret()
+		if err != nil {
+			return id, err
+		}
+		id.ID = "host-" + randomID[:22]
+		id.Secret, err = auth.NewSecret()
+		if err != nil {
+			return id, err
+		}
 	}
-	randomID, err := auth.NewSecret()
-	if err != nil {
-		return id, err
-	}
-	id.ID = "host-" + randomID[:22]
-	id.Secret, err = auth.NewSecret()
+	id.E2EEKey, err = e2ee.NewKey()
 	if err != nil {
 		return id, err
 	}

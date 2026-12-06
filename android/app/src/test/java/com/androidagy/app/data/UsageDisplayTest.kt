@@ -2,6 +2,7 @@ package com.androidagy.app.data
 
 import com.androidagy.app.data.protocol.ProtocolJson
 import com.androidagy.app.data.protocol.SessionSummary
+import com.androidagy.app.data.protocol.SessionUsage
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.UsageDisplay
 import com.androidagy.app.data.protocol.UsageMetrics
@@ -48,5 +49,32 @@ class UsageDisplayTest {
         assertEquals("0.0%", UsageDisplay.percent(0.0))
         assertNull(UsageDisplay.rate(Double.NaN))
         assertNull(UsageDisplay.rate(null))
+    }
+
+    @Test
+    fun overallCachePrefersTheBridgeValueToTheLatestStepOrCounterEstimate() {
+        val usage = SessionUsage(
+            latest = UsageMetrics(cacheHitPercent = 90.0),
+            cumulative = UsageMetrics(inputTokens = 700, cachedReadTokens = 300, cacheHitPercent = 35.0),
+        )
+        assertEquals(35.0, UsageDisplay.overallCacheHitPercent(usage)!!, 1e-9)
+    }
+
+    @Test
+    fun overallCacheFallsBackToCumulativeCountersWithEitherInputConvention() {
+        val exclusive = UsageMetrics(inputTokens = 50, cachedReadTokens = 40, cachedWriteTokens = 10, outputTokens = 20, totalTokens = 120)
+        val inclusive = exclusive.copy(inputTokens = 100)
+        assertEquals(40.0, UsageDisplay.overallCacheHitPercent(SessionUsage(cumulative = exclusive))!!, 1e-9)
+        assertEquals(40.0, UsageDisplay.overallCacheHitPercent(SessionUsage(cumulative = inclusive))!!, 1e-9)
+        assertEquals(0.0, UsageDisplay.overallCacheHitPercent(SessionUsage(cumulative = exclusive.copy(cachedReadTokens = 0)))!!, 1e-9)
+    }
+
+    @Test
+    fun overallCacheFallsBackToLatestOnlyWhenCumulativePromptIsUnavailable() {
+        val usage = SessionUsage(latest = UsageMetrics(cacheHitPercent = 90.0))
+        assertEquals(90.0, UsageDisplay.overallCacheHitPercent(usage)!!, 1e-9)
+        assertEquals(90.0, UsageDisplay.overallCacheHitPercent(usage.copy(cumulative = UsageMetrics(totalTokens = 120)))!!, 1e-9)
+        assertNull(UsageDisplay.overallCacheHitPercent(usage.copy(cumulative = UsageMetrics(inputTokens = 100))))
+        assertNull(UsageDisplay.overallCacheHitPercent(null))
     }
 }

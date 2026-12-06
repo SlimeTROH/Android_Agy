@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/androidagy/androidagy/internal/attachment"
+	"github.com/androidagy/androidagy/pkg/e2ee"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
@@ -356,16 +358,35 @@ func (d *attachmentDownloader) uploadForClient(ctx context.Context, file *os.Fil
 		}
 		mediaType = http.DetectContentType(header[:n])
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, d.origin+"/api/v1/host/attachments", io.LimitReader(file, info.Size()))
+	name := attachment.Filename(info.Name())
+	wireName, wireMIME, wireSize := name, mediaType, info.Size()
+	body := io.LimitReader(file, info.Size())
+	var digest string
+	if len(d.key) != 0 {
+		plain, err := io.ReadAll(body)
+		if err != nil {
+			return ref, err
+		}
+		if int64(len(plain)) != info.Size() {
+			return ref, failure(protocol.CodeConflict, "file changed while reading")
+		}
+		sealed, err := e2ee.SealBlob(d.key, d.host.ID, e2ee.HostToClient, plain)
+		if err != nil {
+			return ref, err
+		}
+		wireName, wireMIME, wireSize = protocol.EncryptedAttachmentName, protocol.EncryptedAttachmentMIME, int64(len(sealed))
+		digest, body = e2ee.BlobDigest(sealed), bytes.NewReader(sealed)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, d.origin+"/api/v1/host/attachments", body)
 	if err != nil {
 		return ref, err
 	}
-	request.ContentLength = info.Size()
+	request.ContentLength = wireSize
 	request.Header.Set("Authorization", "Bearer "+d.host.Secret)
 	request.Header.Set(protocol.HeaderHostID, d.host.ID)
-	request.Header.Set("Content-Type", mediaType)
-	request.Header.Set("X-AGY-Mime", mediaType)
-	request.Header.Set("X-AGY-Filename", attachment.Filename(info.Name()))
+	request.Header.Set("Content-Type", wireMIME)
+	request.Header.Set("X-AGY-Mime", wireMIME)
+	request.Header.Set("X-AGY-Filename", wireName)
 	response, err := d.client.Do(request)
 	if err != nil {
 		return ref, err
@@ -381,8 +402,15 @@ func (d *attachmentDownloader) uploadForClient(ctx context.Context, file *os.Fil
 		}
 		return ref, failure(protocol.CodeUnavailable, "relay rejected the file upload")
 	}
-	if err := decoder.Decode(&ref); err != nil || !portableID(ref.ID) || ref.Size != info.Size() {
+	if err := decoder.Decode(&ref); err != nil || !portableID(ref.ID) || ref.Size != wireSize {
 		return protocol.AttachmentRef{}, failure(protocol.CodeUnavailable, "relay returned an invalid file reference")
+	}
+	if digest != "" {
+		kind := protocol.AttachmentFile
+		if strings.HasPrefix(mediaType, "image/") {
+			kind = protocol.AttachmentImage
+		}
+		return protocol.AttachmentRef{ID: ref.ID, Name: name, MimeType: mediaType, Size: info.Size(), Kind: kind, CiphertextSHA256: digest}, nil
 	}
 	ref.LocalPath = ""
 	return ref, nil

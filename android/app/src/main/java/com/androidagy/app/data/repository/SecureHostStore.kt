@@ -26,8 +26,10 @@ data class HostProfile(
     val expiresAt: String,
     val token: String,
     val tlsPin: String? = null,
+    val e2eeKey: String? = null,
 ) {
     val tlsPinned: Boolean get() = tlsPin != null
+    val e2eeEnabled: Boolean get() = e2eeKey != null
 
     override fun toString(): String = "HostProfile(hostId=$hostId, name=$name, relayUrl=$relayUrl)"
 }

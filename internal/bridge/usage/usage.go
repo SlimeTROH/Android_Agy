@@ -32,27 +32,38 @@ func Measure(reported ReportedTokens, elapsed time.Duration) *protocol.UsageMetr
 		InputTokens: input, OutputTokens: output, CachedReadTokens: read, CachedWriteTokens: write,
 		ThoughtTokens: thought, TotalTokens: total, DurationMs: max(0, elapsed.Milliseconds()),
 	}
-	promptTokens := input + read + write
-	if hasTotal && hasInput && hasRead && total > 0 && read > 0 && read <= input {
-		// Some providers already include cache counts in their reported input.
-		inclusiveDifference := math.Abs(float64(input + output + thought - total))
-		exclusiveDifference := math.Abs(float64(promptTokens + output + thought - total))
-		if inclusiveDifference < exclusiveDifference {
-			promptTokens = input
-		}
-	}
+	promptTokens := promptTokenCount(metrics)
 	if hasInput || hasRead || hasWrite {
 		metrics.ContextTokens = promptTokens
 	}
 	if hasRead && promptTokens > 0 {
-		percent := min(100, max(0, float64(read)/float64(promptTokens)*100))
-		metrics.CacheHitPercent = &percent
+		metrics.CacheHitPercent = cacheHitPercent(read, float64(promptTokens))
 	}
 	if hasOutput && elapsed > 0 {
 		rate := float64(output) / elapsed.Seconds()
 		metrics.TokensPerSecond = &rate
 	}
 	return metrics
+}
+
+func promptTokenCount(metrics *protocol.UsageMetrics) int64 {
+	input, read := metrics.InputTokens, metrics.CachedReadTokens
+	prompt := input + read + metrics.CachedWriteTokens
+	if metrics.TotalTokens > 0 && read > 0 && read <= input {
+		// Some providers already include cache counts in their reported input.
+		nonPrompt := metrics.OutputTokens + metrics.ThoughtTokens
+		inclusiveDifference := math.Abs(float64(input + nonPrompt - metrics.TotalTokens))
+		exclusiveDifference := math.Abs(float64(prompt + nonPrompt - metrics.TotalTokens))
+		if inclusiveDifference < exclusiveDifference {
+			return input
+		}
+	}
+	return prompt
+}
+
+func cacheHitPercent(read int64, prompt float64) *float64 {
+	percent := min(100, max(0, float64(read)/prompt*100))
+	return &percent
 }
 
 func count(raw *int64) (int64, bool) {
@@ -62,17 +73,31 @@ func count(raw *int64) (int64, bool) {
 	return *raw, true
 }
 
-// Accumulate creates a snapshot after one completed turn. Context and rates are per-turn values.
+// Accumulate creates a snapshot after one completed turn.
 func Accumulate(previous *protocol.SessionUsage, final *protocol.UsageMetrics) *protocol.SessionUsage {
 	if final == nil {
 		return previous
 	}
+	return AccumulateWithPromptTokens(previous, final, promptTokenCount(final))
+}
+
+// AccumulateWithPromptTokens uses the sum of measured prompts when one turn
+// contains multiple model calls and the latest context describes only one call.
+func AccumulateWithPromptTokens(previous *protocol.SessionUsage, final *protocol.UsageMetrics, promptTokens int64) *protocol.SessionUsage {
 	var snapshot protocol.SessionUsage
 	var total protocol.UsageMetrics
+	cumulativePrompt := float64(promptTokens)
 	if previous != nil {
 		snapshot.TurnCount = previous.TurnCount
 		if previous.Cumulative != nil {
 			total = *previous.Cumulative
+			if total.CacheHitPercent != nil && *total.CacheHitPercent > 0 && total.CachedReadTokens > 0 {
+				// Recover the prior prompt count from its rate so turns with
+				// different input conventions don't skew each other's totals.
+				cumulativePrompt += math.Round(float64(total.CachedReadTokens) * 100 / *total.CacheHitPercent)
+			} else {
+				cumulativePrompt += float64(promptTokenCount(&total))
+			}
 		}
 	}
 	total.InputTokens += final.InputTokens
@@ -82,6 +107,12 @@ func Accumulate(previous *protocol.SessionUsage, final *protocol.UsageMetrics) *
 	total.ThoughtTokens += final.ThoughtTokens
 	total.TotalTokens += final.TotalTokens
 	total.DurationMs += final.DurationMs
+	total.ContextTokens = 0
+	cacheReported := total.CachedReadTokens > 0 || final.CacheHitPercent != nil || total.CacheHitPercent != nil
+	total.CacheHitPercent = nil
+	if cumulativePrompt > 0 && cacheReported {
+		total.CacheHitPercent = cacheHitPercent(total.CachedReadTokens, cumulativePrompt)
+	}
 	snapshot.Latest = final
 	snapshot.Cumulative = &total
 	snapshot.TurnCount++

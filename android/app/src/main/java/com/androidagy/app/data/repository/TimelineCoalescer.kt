@@ -13,6 +13,7 @@ private val userPromptMetadata = Regex(
     RegexOption.DOT_MATCHES_ALL,
 )
 private val mirroredPromptWindow = Duration.ofSeconds(15)
+private val queuedPromptWindow = Duration.ofMinutes(10)
 private val legacyAttachmentTail = Regex(
     """(?:^|(?:\r?\n){2})\s*AndroidAgy attachments \(saved on this PC\):\r?\n\s*\{.*\}\s*$""",
     RegexOption.DOT_MATCHES_ALL,
@@ -40,10 +41,71 @@ private data class StepKey(val sessionId: String, val engine: String, val type: 
 
 private fun TimelineEvent.stepKey(): StepKey? = stepIndex?.let { StepKey(sessionId, engine, type, it) }
 
+internal fun TimelineEvent.isUnconfirmedUserMessage(): Boolean =
+    type == Wire.USER_MESSAGE && (awaitingUserEcho || status in setOf("pending", "queued", "failed"))
+
+private fun TimelineEvent.matchesUserEcho(other: TimelineEvent): Boolean {
+    if (type != Wire.USER_MESSAGE || other.type != Wire.USER_MESSAGE || sessionId != other.sessionId) return false
+    if (stepKey()?.let { it == other.stepKey() } == true) return true
+    val first = timestamp(timestamp) ?: return false
+    val second = timestamp(other.timestamp) ?: return false
+    if (Duration.between(first, second).abs() > queuedPromptWindow || promptText() != other.promptText()) return false
+    val sent = attachments
+    val echoed = other.attachments
+    if (sent.map { it.id } == echoed.map { it.id }) return true
+    // Native Desktop assigns new media IDs when it writes the transcript.
+    return sent.size == echoed.size && sent.zip(echoed).all { (a, b) ->
+        if (a.id == b.id) return@all true
+        val native = listOf(a, b).firstOrNull { it.id.startsWith("desktop-media-") || it.id.startsWith("desktop-file-") }
+            ?: return@all false
+        a.kind == b.kind && a.mimeType.substringBefore(';') == b.mimeType.substringBefore(';') &&
+            (a.name == b.name || native.name in setOf("image", "attachment"))
+    }
+}
+
+private fun TimelineEvent.withUserMessageIdentity(previous: TimelineEvent): TimelineEvent =
+    copy(localSendId = previous.localSendId ?: localSendId, data = data ?: previous.data)
+
+private fun MutableList<TimelineEvent>.appendUserMessage(event: TimelineEvent): Boolean {
+    val step = event.stepKey()
+    val stepMatch = if (step == null) -1 else indexOfLast { it.stepKey() == step }
+    val confirmed = !event.isUnconfirmedUserMessage()
+    if (stepMatch >= 0 && !this[stepMatch].isUnconfirmedUserMessage()) return false
+    if (!confirmed && event.localSendId != null) {
+        if (any { it.localSendId == event.localSendId }) return false
+        val queued = indexOfFirst { it.status == "queued" && it.localSendId == null && it.matchesUserEcho(event) }
+        if (queued >= 0) {
+            this[queued] = this[queued].withUserMessageIdentity(event).copy(awaitingUserEcho = true)
+            return true
+        }
+    }
+
+    val replace = when {
+        confirmed || event.status == "queued" && event.localSendId == null -> {
+            if (stepMatch >= 0) stepMatch else indexOfFirst {
+                it.isUnconfirmedUserMessage() && (confirmed || it.localSendId != null && it.stepIndex == null) &&
+                    it.matchesUserEcho(event)
+            }
+        }
+        else -> -1
+    }
+    if (replace >= 0) {
+        val old = this[replace]
+        this[replace] = event.withUserMessageIdentity(old).copy(awaitingUserEcho = !confirmed && old.awaitingUserEcho)
+        return true
+    }
+    if (stepMatch >= 0 || event.localSendId != null && any { it.localSendId == event.localSendId }) return false
+    val previous = lastOrNull { it.type == Wire.USER_MESSAGE && it.sessionId == event.sessionId }
+    if (confirmed && previous?.isUnconfirmedUserMessage() == false && previous.duplicatesUserMessage(event, true)) return false
+    return add(event)
+}
+
 internal fun prependTimelineHistory(older: List<TimelineEvent>, newer: List<TimelineEvent>): List<TimelineEvent> {
     val known = newer.toHashSet()
     val steps = newer.mapNotNull(TimelineEvent::stepKey).toHashSet()
-    return older.filterNot { it in known || it.stepKey() in steps } + newer
+    val confirmedSteps = newer.filterNot(TimelineEvent::isUnconfirmedUserMessage).mapNotNull(TimelineEvent::stepKey).toHashSet()
+    return older.filterNot { it in known || it.stepKey() in steps &&
+        (it.isUnconfirmedUserMessage() || it.stepKey() in confirmedSteps) } + newer
 }
 
 internal fun earlierHistoryPrefix(
@@ -81,24 +143,54 @@ internal fun mergeTimelineHistory(
     revision: Long,
     loadedRevision: Long,
     afterGap: Boolean,
+    unconfirmed: List<TimelineEvent> = emptyList(),
 ): List<TimelineEvent> {
     val known = history.toHashSet()
-    val steps = history.mapNotNull(TimelineEvent::stepKey).toHashSet()
-    val newest = history.mapNotNull { timestamp(it.timestamp) }.maxOrNull()
-    val historyPrompts = history.filter { it.type == Wire.USER_MESSAGE }
+    val persisted = history.filterNot(TimelineEvent::isUnconfirmedUserMessage)
+    val steps = persisted.mapNotNull(TimelineEvent::stepKey).toHashSet()
+    val newest = persisted.mapNotNull { timestamp(it.timestamp) }.maxOrNull()
+    val historyPrompts = persisted.filter { it.type == Wire.USER_MESSAGE }
     val recentStart = revision - recent.size + 1L
     val tail = recent.filterIndexed { index, event ->
-        if (event in known || event.stepKey() in steps) return@filterIndexed false
+        if (event.isUnconfirmedUserMessage() || event in known || event.stepKey() in steps) return@filterIndexed false
         val time = timestamp(event.timestamp)
         val keep = when {
             history.isEmpty() && !afterGap -> true
+            newest != null && time != null && time <= newest &&
+                event.type == Wire.USER_MESSAGE && history.any { it.isUnconfirmedUserMessage() && it.matchesUserEcho(event) } -> true
             newest != null && time != null -> time > newest
             else -> recentStart + index > loadedRevision
         }
         keep && (event.type != Wire.USER_MESSAGE ||
             historyPrompts.none { event.duplicatesUserMessage(it, allowUntimedMirror = false) })
     }
-    return history + tail
+    val combined = mutableListOf<TimelineEvent>()
+    for (event in history + tail) {
+        if (event.type == Wire.USER_MESSAGE) combined.appendUserMessage(event)
+        else combined.add(event)
+    }
+    val inFlight = mutableListOf<TimelineEvent>()
+    for (event in recent.filter(TimelineEvent::isUnconfirmedUserMessage) + unconfirmed) {
+        inFlight.appendUserMessage(event)
+    }
+    val matched = mutableSetOf<Int>()
+    for (message in inFlight) {
+        val index = combined.indices.firstOrNull { i ->
+            val real = combined[i]
+            val requested = timestamp(message.timestamp)
+            val received = timestamp(real.timestamp)
+            i !in matched && !real.isUnconfirmedUserMessage() && message.matchesUserEcho(real) &&
+                (message.stepKey()?.let { it == real.stepKey() } == true || requested == null || received == null ||
+                    received >= requested.minus(mirroredPromptWindow))
+        }
+        if (index != null) {
+            matched += index
+            combined[index] = combined[index].withUserMessageIdentity(message)
+        } else {
+            combined.appendUserMessage(message)
+        }
+    }
+    return combined
 }
 
 data class TimelineState(
@@ -112,15 +204,15 @@ object TimelineCoalescer {
     fun append(state: TimelineState, event: TimelineEvent): TimelineState {
         if (event.type == Wire.USAGE_UPDATE) return state
         val items = state.timeline
+        if (event.type == Wire.USER_MESSAGE) {
+            val timeline = items.toMutableList()
+            return if (timeline.appendUserMessage(event)) state.copy(timeline = timeline) else state
+        }
         val step = event.stepKey()
         if (step != null && items.any { it.stepKey() == step }) return state
         if (event.type == Wire.PERMISSION_REQUEST && event.permissionId != null &&
             state.pending.any { it.sessionId == event.sessionId && it.permissionId == event.permissionId }
         ) return state
-        if (event.type == Wire.USER_MESSAGE) {
-            val lastPrompt = items.lastOrNull { it.type == Wire.USER_MESSAGE && it.sessionId == event.sessionId }
-            if (lastPrompt?.duplicatesUserMessage(event, allowUntimedMirror = true) == true) return state
-        }
         val previous = items.lastOrNull()
         val timeline = when {
             previous != null && mergesText(previous, event) ->

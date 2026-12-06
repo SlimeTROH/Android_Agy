@@ -24,6 +24,7 @@ const (
 
 var (
 	ErrUnauthorized = errors.New("invalid credential")
+	ErrHostCapacity = errors.New("relay host limit reached")
 	ErrInvalidInput = errors.New("invalid authentication input")
 	ErrInvalidPair  = errors.New("invalid or expired pairing credential")
 	ErrDeviceGone   = errors.New("device not found")
@@ -156,7 +157,7 @@ func validName(name string) bool {
 }
 
 // AuthenticateHost enrolls an unknown host only when enrollment was authorized by the caller.
-func (s *Store) AuthenticateHost(id, name, secret string, enroll bool) (Host, error) {
+func (s *Store) AuthenticateHost(id, name, secret string, enroll bool, maxHosts ...int) (Host, error) {
 	name = strings.TrimSpace(name)
 	if !validHostID(id) || name != "" && !validName(name) {
 		return Host{}, ErrInvalidInput
@@ -177,6 +178,8 @@ func (s *Store) AuthenticateHost(id, name, secret string, enroll bool) (Host, er
 		}
 	} else if !enroll {
 		return Host{}, ErrUnauthorized
+	} else if len(maxHosts) > 0 && len(s.state.Hosts) >= maxHosts[0] {
+		return Host{}, ErrHostCapacity
 	}
 	next := old
 	if !exists {

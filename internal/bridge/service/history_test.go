@@ -9,7 +9,7 @@ import (
 )
 
 func TestSessionDetailAdjustsCursorForFrameLimit(t *testing.T) {
-	summary := protocol.SessionSummary{ID: "desktop", Title: strings.Repeat("t", protocol.MaxFrameBytes-(64<<10))}
+	summary := protocol.SessionSummary{ID: "desktop", Title: strings.Repeat("t", protocol.MaxEncryptedPlaintextBytes-(64<<10))}
 	history := []protocol.TimelineEvent{
 		{Type: protocol.EventUserMessage, Text: strings.Repeat("y", 80<<10)},
 		{Type: protocol.EventTextDelta, Text: strings.Repeat("x", 80<<10)},
@@ -20,7 +20,7 @@ func TestSessionDetailAdjustsCursorForFrameLimit(t *testing.T) {
 		t.Fatalf("frame-limited page history count=%d, more=%t, truncated=%t, cursor=%v",
 			len(detail.History), detail.HasMoreHistory, detail.HistoryTruncated, detail.NextBeforeIndex)
 	}
-	if length := len(protocol.JSON(detail)); length >= protocol.MaxFrameBytes {
+	if length := len(protocol.JSON(detail)); length >= protocol.MaxEncryptedPlaintextBytes {
 		t.Fatalf("encoded page still exceeds frame limit: %d", length)
 	}
 }

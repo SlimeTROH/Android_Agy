@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -86,7 +87,8 @@ func TestDesktopMeasuredUsageAndQuota(t *testing.T) {
 		t.Fatalf("latest usage: %+v", latest)
 	}
 	if total.InputTokens != 230 || total.CachedReadTokens != 970 || total.CachedWriteTokens != 10 ||
-		total.ThoughtTokens != 5 || total.OutputTokens != 50 || total.TotalTokens != 1035 {
+		total.ThoughtTokens != 5 || total.OutputTokens != 50 || total.TotalTokens != 1035 || total.ContextTokens != 0 ||
+		total.CacheHitPercent == nil || math.Abs(*total.CacheHitPercent-970.0/1210*100) > 1e-9 {
 		t.Fatalf("cumulative usage: %+v", total)
 	}
 	quota, err := client.Quota(ctx)
@@ -118,6 +120,42 @@ func TestDesktopMeasuredUsageAndQuota(t *testing.T) {
 	sessions, err = client.List(ctx)
 	if err != nil || sessions[0].Usage.TurnCount != 1 || sessions[0].Usage.Cumulative.InputTokens != 100 {
 		t.Fatalf("transcript rewrite retained stale telemetry: %+v, %v", sessions, err)
+	}
+}
+
+func TestDesktopCumulativeUsageIncludesActiveTurnOnce(t *testing.T) {
+	client := New(t.TempDir())
+	path, err := client.transcriptPath("mixed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{
+		`{"type":"USER_INPUT","step_index":0}`,
+		`{"type":"PLANNER_RESPONSE","step_index":1,"input_tokens":100,"cache_read_tokens":60,"cache_write_tokens":20,"output_tokens":10,"total_tokens":110}`,
+		`{"type":"USER_INPUT","step_index":2}`,
+		`{"type":"PLANNER_RESPONSE","step_index":3,"input_tokens":60,"cache_read_tokens":40,"cache_write_tokens":20,"output_tokens":10,"total_tokens":130}`,
+		`{"type":"PLANNER_RESPONSE","step_index":4,"input_tokens":50,"cache_read_tokens":100,"output_tokens":5}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, state := range []struct {
+		active bool
+		turns  int
+	}{{true, 1}, {true, 1}, {false, 2}} {
+		_, _, snapshot, current := client.readUsage(ctx, "mixed", state.active, nil)
+		if snapshot == nil || snapshot.TurnCount != state.turns || current == nil || current.ContextTokens != 150 {
+			t.Fatalf("active=%t expected %d completed turns and latest prompt 150: %+v; %+v", state.active, state.turns, snapshot, current)
+		}
+		total := snapshot.Cumulative
+		if total == nil || total.ContextTokens != 0 || total.CachedReadTokens != 200 || total.CacheHitPercent == nil ||
+			math.Abs(*total.CacheHitPercent-200.0/370*100) > 1e-9 {
+			t.Fatalf("active=%t expected 200 hits across 370 prompt tokens: %+v", state.active, total)
+		}
 	}
 }
 
@@ -200,12 +238,16 @@ func TestDesktopMonitorPublishesMeasuredTurnTiming(t *testing.T) {
 		*update.Usage.TokensPerSecond <= 0 || update.Usage.DurationMs < 2000 {
 		t.Fatalf("missing measured live usage: %+v; usage %+v", update, update.Usage)
 	}
+	if len(summaries) != 1 || summaries[0].Status != protocol.StatusRunning || summaries[0].Usage.TurnCount != 0 ||
+		summaries[0].Usage.Cumulative.CacheHitPercent == nil || *summaries[0].Usage.Cumulative.CacheHitPercent != 60 {
+		t.Fatalf("missing active cumulative usage: %+v", summaries)
+	}
 	running.Store(false)
 	watcher.poll(ctx)
 	done := events[len(events)-1]
 	if done.Type != protocol.EventDone || done.Usage == nil || done.Usage.TokensPerSecond == nil ||
-		done.Usage.DurationMs < update.Usage.DurationMs || len(summaries) != 1 || summaries[0].Usage.TurnCount != 1 ||
-		summaries[0].Usage.Cumulative.OutputTokens != 12 {
+		done.Usage.DurationMs < update.Usage.DurationMs || len(summaries) != 2 || summaries[1].Usage.TurnCount != 1 ||
+		summaries[1].Usage.Cumulative.OutputTokens != 12 {
 		t.Fatalf("missing completion telemetry: %+v; summaries %+v", done, summaries)
 	}
 	// A cancelled follow-up that produced no planner telemetry must not reuse
@@ -214,7 +256,7 @@ func TestDesktopMonitorPublishesMeasuredTurnTiming(t *testing.T) {
 	watcher.poll(ctx)
 	running.Store(false)
 	watcher.poll(ctx)
-	if event := events[len(events)-1]; event.Type != protocol.EventDone || event.Usage != nil || len(summaries) != 1 {
+	if event := events[len(events)-1]; event.Type != protocol.EventDone || event.Usage != nil || len(summaries) != 2 {
 		t.Fatalf("reused prior turn telemetry: %+v", event)
 	}
 }

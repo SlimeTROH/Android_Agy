@@ -168,10 +168,10 @@ private fun MutableList<DiffLine>.appendChanges(old: List<SourceLine>, new: List
 internal fun DiffPanel(diff: DiffContent, title: String? = null) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.surface.luminance() < 0.45
-    val addition = if (dark) SpanStyle(color = Color(0xFF9DE6B8), background = Color(0xFF173323))
-    else SpanStyle(color = Color(0xFF195E35), background = Color(0xFFE0F5E7))
-    val deletion = if (dark) SpanStyle(color = Color(0xFFFFAAA8), background = Color(0xFF3A2127))
-    else SpanStyle(color = Color(0xFF942B39), background = Color(0xFFFFE9EA))
+    val addition = if (dark) SpanStyle(color = Color(0xFF9DE6B8), background = Color(0xFF173323).copy(alpha = 0.5f))
+    else SpanStyle(color = Color(0xFF195E35), background = Color(0xFFE0F5E7).copy(alpha = 0.5f))
+    val deletion = if (dark) SpanStyle(color = Color(0xFFFFAAA8), background = Color(0xFF3A2127).copy(alpha = 0.5f))
+    else SpanStyle(color = Color(0xFF942B39), background = Color(0xFFFFE9EA).copy(alpha = 0.5f))
     val headerColor = colors.primary
     val rendered = remember(diff, dark, headerColor) {
         buildAnnotatedString {

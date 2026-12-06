@@ -1,14 +1,19 @@
 package com.androidagy.app.data.repository
 
 import android.content.Context
+import android.os.SystemClock
 import com.androidagy.app.data.network.RelayAddresses
 import com.androidagy.app.data.network.RelayApiClient
 import com.androidagy.app.data.network.RelayException
 import com.androidagy.app.data.network.RelaySocketManager
 import com.androidagy.app.data.network.SocketState
+import com.androidagy.app.data.network.E2EECrypto
+import com.androidagy.app.data.network.ReconnectGrace
 import com.androidagy.app.data.network.SocketUpdate
 import com.androidagy.app.data.network.UploadSource
 import com.androidagy.app.data.network.newRelayTransport
+import com.androidagy.app.data.network.hideReconnectNotice
+import com.androidagy.app.data.network.isReconnecting
 import com.androidagy.app.data.protocol.ApprovalPolicySet
 import com.androidagy.app.data.protocol.AttachmentRef
 import com.androidagy.app.data.protocol.CommandInfo
@@ -21,6 +26,8 @@ import com.androidagy.app.data.protocol.FilesListRequest
 import com.androidagy.app.data.protocol.FilesListResponse
 import com.androidagy.app.data.protocol.HealthResponse
 import com.androidagy.app.data.protocol.HostInfo
+import com.androidagy.app.data.protocol.HostScreenshotRequest
+import com.androidagy.app.data.protocol.HostScreenshotResponse
 import com.androidagy.app.data.protocol.HostStatus
 import com.androidagy.app.data.protocol.ModelList
 import com.androidagy.app.data.protocol.PairClaimRequest
@@ -45,6 +52,7 @@ import com.androidagy.app.data.protocol.WorkspaceList
 import java.io.File
 import java.io.IOException
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -52,6 +60,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -59,12 +68,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import okhttp3.OkHttpClient
@@ -92,7 +104,10 @@ data class HostState(
     val sessions: Map<String, SessionState> = emptyMap(),
     val projects: List<ProjectInfo> = emptyList(),
     val error: String? = null,
-)
+    internal val withinReconnectGrace: Boolean = false,
+) {
+    internal val silentReconnect: Boolean get() = hideReconnectNotice(socketState, withinReconnectGrace)
+}
 
 data class RepositoryState(
     val hosts: List<HostProfile> = emptyList(),
@@ -119,6 +134,7 @@ class HostRepository(
     private val storeMutex = Mutex()
     private val api = RelayApiClient(transport)
     private val links = ConcurrentHashMap<String, HostLink>()
+    private val foregroundResumes = MutableStateFlow(0L)
     @Volatile private var monitoring = false
     @Volatile private var activeSession: ActiveSession? = null
     private val _foregroundSession = MutableStateFlow<AlertSession?>(null)
@@ -149,6 +165,11 @@ class HostRepository(
         for (link in links.values) link.socket.setEnabled(enabled)
     }
 
+    fun onForegroundResume() {
+        foregroundResumes.update { it + 1L }
+        for (link in links.values) link.socket.retryNow()
+    }
+
     fun setActiveSession(hostId: String?, sessionId: String?) {
         activeSession = if (hostId != null && sessionId != null) ActiveSession(hostId, sessionId) else null
     }
@@ -160,16 +181,17 @@ class HostRepository(
     fun isForegroundSession(hostId: String, sessionId: String): Boolean =
         foregroundSession.value.matchesConversation(hostId, sessionId)
 
-    suspend fun pair(relayUrl: String, pairCode: String, deviceName: String, tlsPin: String? = null): HostProfile =
-        pair(relayUrl, PairClaimRequest(pairCode = pairCode.trim(), deviceName = deviceName.trim()), tlsPin)
+    suspend fun pair(relayUrl: String, pairCode: String, deviceName: String, tlsPin: String? = null, e2eeKey: String? = null): HostProfile =
+        pair(relayUrl, PairClaimRequest(pairCode = pairCode.trim(), deviceName = deviceName.trim()), tlsPin, e2eeKey)
 
-    suspend fun pair(relayUrl: String, input: PairClaimRequest, tlsPin: String? = null): HostProfile =
-        claim(relayUrl, input, null, null, tlsPin)
+    suspend fun pair(relayUrl: String, input: PairClaimRequest, tlsPin: String? = null, e2eeKey: String? = null): HostProfile =
+        claim(relayUrl, input, null, null, tlsPin, e2eeKey)
 
     suspend fun pairQr(raw: String, deviceName: String): HostProfile {
         val qr = PairQrParser.parse(raw)
         require(Instant.parse(qr.expiresAt).isAfter(Instant.now())) { "配对二维码已过期" }
-        return claim(qr.relayUrl, PairClaimRequest(pairToken = qr.pairToken, deviceName = deviceName.trim()), qr.hostId, qr.hostName, qr.tlsPin)
+        return claim(qr.relayUrl, PairClaimRequest(pairToken = qr.pairToken, deviceName = deviceName.trim()),
+            qr.hostId, qr.hostName, qr.tlsPin, qr.e2eeKey)
     }
 
     private suspend fun claim(
@@ -178,27 +200,34 @@ class HostRepository(
         expectedHost: String?,
         qrName: String?,
         tlsPin: String?,
+        e2eeKey: String?,
     ): HostProfile {
         initialized.await()
+        e2eeKey?.let(E2EECrypto::validateKey)
         val address = RelayAddresses.origin(relayUrl, tlsPin)
         val pin = tlsPin ?: _state.value.hosts.firstOrNull {
             it.tlsPinned && (it.hostId == expectedHost || RelayAddresses.origin(it.relayUrl) == address)
         }?.tlsPin
         val origin = RelayAddresses.origin(relayUrl, pin).toString().trimEnd('/')
         val pairingApi = if (pin == null) api else RelayApiClient.pinned(transport, address, pin)
-        val claim = pairingApi.claim(origin, input)
+        val claim = pairingApi.claim(origin, if (e2eeKey == null) input else input.copy(deviceName = "AndroidAgy"))
         require(expectedHost == null || claim.hostId == expectedHost) { "配对结果与二维码上的主机不一致" }
         require(pin != null || _state.value.hosts.none { it.hostId == claim.hostId && it.tlsPinned }) {
             "重新配对固定了 TLS 证书指纹的主机时，需要有效的证书指纹"
         }
+        if (e2eeKey != null) RelayAddresses.socket(claim.wsUrl, address)
         val info = recoverable { pairingApi.hosts(origin, claim.deviceToken).firstOrNull { it.id == claim.hostId } }
         val profile = HostProfile(
-            hostId = claim.hostId, name = info?.name ?: qrName ?: claim.hostId, relayUrl = origin,
+            hostId = claim.hostId, name = qrName ?: info?.name ?: claim.hostId, relayUrl = origin,
             wsUrl = claim.wsUrl, token = claim.deviceToken, deviceId = claim.deviceId, expiresAt = claim.expiresAt, tlsPin = pin,
+            e2eeKey = e2eeKey,
         )
         storeMutex.withLock {
             require(profile.tlsPinned || _state.value.hosts.none { it.hostId == profile.hostId && it.tlsPinned }) {
                 "重新配对固定了 TLS 证书指纹的主机时，需要有效的证书指纹"
+            }
+            require(profile.e2eeEnabled || _state.value.hosts.none { it.hostId == profile.hostId && it.e2eeEnabled }) {
+                "请扫描包含端到端加密密钥的配对二维码"
             }
             val profiles = _state.value.hosts.filterNot { it.hostId == profile.hostId } + profile
             save(profiles, profile.hostId)
@@ -315,7 +344,8 @@ class HostRepository(
                         current.rawHistory, current.nextBeforeIndex ?: 0, detail.history, cursor,
                     )
                     val history = prependTimelineHistory(prefix, detail.history)
-                    val merged = mergeTimelineHistory(history, current.recent, current.revision, revision, afterGap)
+                    val merged = mergeTimelineHistory(history, current.recent, current.revision, revision, afterGap,
+                        current.timeline.filter(TimelineEvent::isUnconfirmedUserMessage))
                     val rebuilt = TimelineCoalescer.reduce(merged)
                     val summary = preferLatest(current.summary, detail.session)
                     val responded = detail.history.filter { it.type == Wire.PERMISSION_RESPONSE }.map(TimelineEvent::permissionId).toSet()
@@ -356,7 +386,8 @@ class HostRepository(
                     ?.takeIf { it in 1 until cursor && (older.hasMoreHistory || older.historyTruncated) }
                 updateSession(link, sessionId) { latest ->
                     val raw = prependTimelineHistory(older.history, latest.rawHistory)
-                    val merged = mergeTimelineHistory(raw, latest.recent, latest.revision, latest.revision, false)
+                    val merged = mergeTimelineHistory(raw, latest.recent, latest.revision, latest.revision, false,
+                        latest.timeline.filter(TimelineEvent::isUnconfirmedUserMessage))
                     latest.copy(
                         rawHistory = merged, timeline = TimelineCoalescer.reduce(merged).timeline,
                         historyVersion = latest.historyVersion + 1L, nextBeforeIndex = next, hasMoreHistory = next != null,
@@ -371,6 +402,10 @@ class HostRepository(
     }
 
     suspend fun listModels(hostId: String) = link(hostId).socket.request<ModelList>(Wire.MODELS_LIST).models
+
+    suspend fun captureHostScreenshot(hostId: String, display: Int = 0): HostScreenshotResponse =
+        link(hostId).socket.request(Wire.HOST_SCREENSHOT,
+            data = ProtocolJson.encodeToJsonElement(HostScreenshotRequest(display = display)))
 
     suspend fun desktopQuota(hostId: String): QuotaSummary = link(hostId).socket.request(Wire.QUOTA_GET)
 
@@ -391,7 +426,8 @@ class HostRepository(
         onProgress: (downloaded: Long, total: Long?) -> Unit = { _, _ -> },
     ) {
         val target = link(hostId)
-        target.api.downloadClientAttachment(target.profile.relayUrl, target.profile.token, attachment.id, destFile, onProgress)
+        target.api.downloadClientAttachment(target.profile.relayUrl, target.profile.token, attachment.id, destFile,
+            crypto = target.crypto, reference = attachment, onProgress = onProgress)
     }
 
     suspend fun listWorkspaces(hostId: String) = link(hostId).socket.request<WorkspaceList>(Wire.WORKSPACES_LIST).workspaces
@@ -437,14 +473,33 @@ class HostRepository(
         onProgress: (uploaded: Long, total: Long?) -> Unit = { _, _ -> },
     ): AttachmentRef {
         val target = link(hostId)
-        return target.api.uploadAttachment(target.profile.relayUrl, target.profile.token, source, onProgress)
+        return target.api.uploadAttachment(target.profile.relayUrl, target.profile.token, source, target.crypto, onProgress)
     }
 
     suspend fun sendPrompt(hostId: String, sessionId: String, text: String, attachments: List<AttachmentRef> = emptyList()) {
         require(text.isNotBlank() || attachments.isNotEmpty()) { "请输入任务消息或添加附件" }
-        val socket = link(hostId).socket
-        socket.trackSession(sessionId)
-        socket.requestData(Wire.SESSIONS_SEND, sessionId, ProtocolJson.encodeToJsonElement(SessionSend(text, attachments)))
+        val target = link(hostId)
+        val summary = _state.value.hostStates[hostId]?.sessions?.get(sessionId)?.summary
+        val localId = UUID.randomUUID().toString()
+        val message = TimelineEvent(Wire.USER_MESSAGE, sessionId, summary?.engine ?: Wire.ACP,
+            timestamp = Instant.now().toString(), text = text, status = "pending",
+            data = attachments.takeIf { it.isNotEmpty() }?.let { files ->
+                buildJsonObject { put("attachments", ProtocolJson.encodeToJsonElement(files)) }
+            },
+            localSendId = localId, awaitingUserEcho = true,
+        )
+        updateSession(target, sessionId) { it.applyTimelineEvent(message) }
+        try {
+            target.socket.trackSession(sessionId)
+            target.socket.requestData(Wire.SESSIONS_SEND, sessionId, ProtocolJson.encodeToJsonElement(SessionSend(text, attachments)))
+            // Desktop echoes through its transcript. Idle ACP submissions can be shown
+            // without a badge immediately and still reconcile their subsequent echo.
+            val status = if (summary?.status == Wire.RUNNING || summary?.engine == Wire.DESKTOP) "queued" else null
+            updateSession(target, sessionId) { it.finishLocalSend(localId, status) }
+        } catch (error: Exception) {
+            updateSession(target, sessionId) { it.finishLocalSend(localId, "failed") }
+            throw error
+        }
     }
 
     suspend fun cancelSession(hostId: String, sessionId: String) {
@@ -486,13 +541,24 @@ class HostRepository(
         val client = pairedApi ?: profile.tlsPin?.let { pin ->
             RelayApiClient.pinned(transport, RelayAddresses.origin(profile.relayUrl, pin), pin)
         } ?: api
-        val socket = RelaySocketManager(profile.hostId, profile.wsUrl, profile.token, scope, client.client, client.pinnedOrigin)
+        val pinnedOrigin = client.pinnedOrigin ?: if (profile.e2eeEnabled) RelayAddresses.origin(profile.relayUrl) else null
+        val socket = RelaySocketManager(profile.hostId, profile.wsUrl, profile.token, scope, client.client, pinnedOrigin, profile.e2eeKey)
         val link = HostLink(profile, socket, client)
         links.put(profile.hostId, link)?.close()
         link.jobs += scope.launch {
-            socket.status.collectLatest { status ->
-                updateHost(link) { it.copy(socketState = status.state, error = status.detail) }
+            val grace = ReconnectGrace()
+            var lastResume = foregroundResumes.value
+            socket.status.combine(foregroundResumes) { status, resume ->
+                status to if (status.state.isReconnecting) resume else null
+            }.distinctUntilChanged().collectLatest { (status, resume) ->
+                val remaining = grace.remaining(status.state, SystemClock.elapsedRealtime(), resume != null && resume != lastResume)
+                if (resume != null) lastResume = resume
+                updateHost(link) { it.copy(socketState = status.state, error = status.detail, withinReconnectGrace = remaining > 0L) }
                 if (status.state == SocketState.CONNECTED) syncConnectedHost(link)
+                if (remaining > 0L) {
+                    delay(remaining)
+                    updateHost(link) { it.copy(withinReconnectGrace = false) }
+                }
             }
         }
         link.jobs += scope.launch {
@@ -606,6 +672,7 @@ class HostRepository(
     private data class ActiveSession(val hostId: String, val sessionId: String)
 
     private class HostLink(val profile: HostProfile, val socket: RelaySocketManager, val api: RelayApiClient) {
+        val crypto = profile.e2eeKey?.let { E2EECrypto(it, profile.hostId) }
         val jobs = mutableListOf<Job>()
         val gaps = ConcurrentHashMap.newKeySet<String>()
         val warmed = ConcurrentHashMap.newKeySet<String>()

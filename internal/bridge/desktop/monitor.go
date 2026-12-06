@@ -2,6 +2,8 @@ package desktop
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"time"
 
 	"github.com/androidagy/androidagy/pkg/protocol"
@@ -15,6 +17,8 @@ const (
 type watchedSession struct {
 	path                string
 	runState            string
+	mode                string
+	title               string
 	stateTime           time.Time
 	tail                transcriptTail
 	lastErr             string
@@ -27,6 +31,7 @@ type watchedSession struct {
 	runStartedAt        time.Time
 	lastInteractionPoll time.Time
 	interactionIDs      map[string]struct{}
+	queuedMessages      map[[32]byte]struct{}
 }
 
 type monitor struct {
@@ -77,6 +82,7 @@ func (m *monitor) poll(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		summary := item.summary()
 		watched := m.watching[item.ID]
 		if watched == nil {
 			path, err := m.client.transcriptPath(item.ID)
@@ -86,6 +92,7 @@ func (m *monitor) poll(ctx context.Context) {
 			watched = &watchedSession{path: path}
 			if !m.ready {
 				watched.runState = item.State.RunState
+				watched.mode, watched.title = summary.Mode, summary.Title
 				if watched.runState == "RUN_STATE_RUNNING" {
 					watched.runStartedAt = item.State.UpdateTime
 				}
@@ -105,6 +112,14 @@ func (m *monitor) poll(ctx context.Context) {
 		m.read(ctx, item.ID, watched)
 		if item.State.RunState != watched.runState {
 			m.changeState(ctx, item, watched)
+		}
+		if summary.Mode != watched.mode || summary.Title != watched.title {
+			watched.mode, watched.title = summary.Mode, summary.Title
+			if m.publish != nil {
+				// Annotation edits do not necessarily advance Desktop's run-state timestamp.
+				summary.UpdatedAt = time.Now().UTC()
+				m.publish(summary)
+			}
 		}
 		if item.State.RunState == "RUN_STATE_RUNNING" {
 			m.pollInteractions(ctx, item.ID, watched)
@@ -138,6 +153,21 @@ func (m *monitor) pollInteractions(ctx context.Context, id string, watched *watc
 	}
 	current := make(map[string]struct{}, len(events))
 	for _, event := range events {
+		if event.Type == protocol.EventUserMessage && event.Status == "queued" {
+			step := int64(-1)
+			if event.Timestamp.IsZero() && event.StepIndex != nil {
+				step = *event.StepIndex
+			}
+			key := sha256.Sum256(fmt.Appendf(nil, "%d|%s|%s|%s", step, event.Timestamp, event.Text, event.Data))
+			if _, seen := watched.queuedMessages[key]; !seen {
+				if watched.queuedMessages == nil {
+					watched.queuedMessages = make(map[[32]byte]struct{})
+				}
+				watched.queuedMessages[key] = struct{}{}
+				m.emit(event)
+			}
+			continue
+		}
 		current[event.PermissionID] = struct{}{}
 	}
 	for permissionID := range watched.interactionIDs {
@@ -146,7 +176,7 @@ func (m *monitor) pollInteractions(ctx context.Context, id string, watched *watc
 		}
 	}
 	for _, event := range events {
-		if _, observed := watched.interactionIDs[event.PermissionID]; !observed {
+		if _, observed := watched.interactionIDs[event.PermissionID]; !observed && event.Type == protocol.EventPermissionRequest {
 			m.emit(event)
 		}
 	}
@@ -158,6 +188,7 @@ func (m *monitor) clearInteractions(id string, watched *watchedSession) {
 		m.emit(m.client.interactionResolution(id, permissionID))
 	}
 	watched.interactionIDs = nil
+	watched.queuedMessages = nil
 	watched.lastInteractionPoll = time.Time{}
 	m.client.pendingInteractions.Delete(id)
 }
@@ -280,7 +311,7 @@ func (m *monitor) read(ctx context.Context, id string, watched *watchedSession) 
 	m.reportError(id, watched, err)
 	if latest != nil {
 		active := watched.runState == "RUN_STATE_RUNNING"
-		model, name, _, measured := m.client.readUsage(ctx, id, active, &watched.timing)
+		model, name, snapshot, measured := m.client.readUsage(ctx, id, active, &watched.timing)
 		if measured != nil {
 			stamp := latest.CreatedAt
 			if watched.stateTime.After(stamp) {
@@ -292,6 +323,12 @@ func (m *monitor) read(ctx context.Context, id string, watched *watchedSession) 
 			}
 			setEventUsage(&event, measured)
 			m.emit(event)
+			if active && m.publish != nil {
+				m.publish(protocol.SessionSummary{
+					ID: id, Engine: protocol.EngineDesktop, Model: model, ModelName: name,
+					Status: protocol.StatusRunning, UpdatedAt: stamp, Usage: snapshot,
+				})
+			}
 		}
 	}
 }

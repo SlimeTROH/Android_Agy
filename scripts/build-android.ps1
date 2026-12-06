@@ -18,7 +18,11 @@ $androidUser = Join-Path $root '.work\android-user'
 $gradleUser = Join-Path $root '.work\android-gradle'
 $keys = Join-Path $android 'keystore'
 $dist = Join-Path $root 'dist'
-$bridge = Join-Path $root 'bin\agy-bridge.exe'
+$bridge = $env:ANDROIDAGY_LIVE_BRIDGE
+$buildLiveBridge = -not $bridge
+if ($buildLiveBridge) {
+    $bridge = Join-Path $root '.work\android-live-bridge.exe'
+}
 $javaExe = Join-Path $jdk 'bin\java.exe'
 if (-not (Test-Path -LiteralPath $javaExe -PathType Leaf) -or -not (Test-Path -LiteralPath (Join-Path $buildTools 'aapt2.exe') -PathType Leaf)) {
     & (Join-Path $PSScriptRoot 'setup-android-toolchain.ps1') -ToolchainRoot $ToolchainRoot
@@ -80,9 +84,11 @@ try {
         }
     }
 
-    if (-not (Test-Path -LiteralPath $bridge -PathType Leaf)) {
+    if ($buildLiveBridge) {
         go build -o $bridge ./cmd/bridge
         Assert-NativeExit 'go build ./cmd/bridge' $LASTEXITCODE
+    } elseif (-not (Test-Path -LiteralPath $bridge -PathType Leaf)) {
+        throw 'ANDROIDAGY_LIVE_BRIDGE must refer to a built Bridge executable.'
     }
     $env:ANDROIDAGY_LIVE_BRIDGE = $bridge
     if (-not $env:ANDROIDAGY_LIVE_AGY) {

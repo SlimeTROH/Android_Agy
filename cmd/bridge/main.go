@@ -18,6 +18,7 @@ func main() {
 	flag.StringVar(&cfg.Listen, "listen", "0.0.0.0:8787", "LAN relay listen address in direct mode")
 	flag.StringVar(&cfg.PublicURL, "public-url", "", "advertised direct-mode origin, defaults to the LAN address")
 	flag.StringVar(&cfg.RelayURL, "relay", os.Getenv("AGY_RELAY_URL"), "relay host WebSocket URL in relay mode")
+	flag.StringVar(&cfg.RelayLink, "relay-link", os.Getenv("AGY_RELAY_LINK"), "shared agy-relay://v1 link or relay HTTP(S) origin")
 	flag.StringVar(&cfg.RelayTLSPin, "relay-tls-pin", os.Getenv("AGY_RELAY_TLS_PIN"), "relay TLS public key pin in sha256/base64 form")
 	flag.Func("enrollment-key", "relay enrollment key for a new host", func(key string) error {
 		cfg.EnrollmentKey = key

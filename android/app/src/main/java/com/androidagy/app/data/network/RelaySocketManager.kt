@@ -15,7 +15,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -48,14 +47,17 @@ class RelaySocketManager(
     scope: CoroutineScope,
     private val client: OkHttpClient = newRelayTransport(),
     pinnedOrigin: HttpUrl? = null,
+    e2eeKey: String? = null,
 ) : AutoCloseable {
+    private val crypto = e2eeKey?.let { E2EECrypto(it, hostId) }
     private val upgrade = Request.Builder()
         .url(RelayAddresses.socket(wsUrl, pinnedOrigin))
         .header("Authorization", "Bearer $token")
         .build()
     private val enabled = MutableStateFlow(false)
+    private val reconnectBackoff = ReconnectBackoff()
     private val active = AtomicReference<Connection?>()
-    private val replay = ReplayCursor(hostId)
+    private val replay = ReplayCursor(hostId, crypto)
     private val updates = Channel<SocketUpdate>(64)
     private val _status = MutableStateFlow(SocketStatus(SocketState.DISCONNECTED))
     val status = _status.asStateFlow()
@@ -75,6 +77,10 @@ class RelaySocketManager(
         enabled.value = value
     }
 
+    fun retryNow() {
+        if (enabled.value) reconnectBackoff.retryNow()
+    }
+
     fun trackSession(sessionId: String) = replay.track(sessionId)
 
     override fun close() {
@@ -89,7 +95,8 @@ class RelaySocketManager(
             status.first { it.state == SocketState.CONNECTED || it.state == SocketState.UNAUTHORIZED }
             active.get() ?: throw IOException("Relay 会话未连接，请检查配对或网络")
         }
-        return exchange(connection, method, sessionId, data)
+        val wireSession = if (method == Wire.EVENTS_REPLAY && crypto != null) crypto.sessionBucket(sessionId).ifEmpty { null } else sessionId
+        return exchange(connection, method, wireSession, data)
     }
 
     private suspend fun reconnect() {
@@ -118,8 +125,8 @@ class RelaySocketManager(
                 connection.finish(IOException("Relay 连接已断开"))
                 socket.cancel()
             }
-            delay(waitMillis)
-            waitMillis = (waitMillis * 2).coerceAtMost(30_000L)
+            waitMillis = if (reconnectBackoff.waitForRetry(waitMillis)) 1_000L
+                else (waitMillis * 2).coerceAtMost(30_000L)
         }
     }
 
@@ -135,14 +142,31 @@ class RelaySocketManager(
 
     private suspend fun exchange(connection: Connection, method: String, sessionId: String?, data: JsonElement?): JsonElement {
         val id = UUID.randomUUID().toString()
-        val request = Envelope(v = Wire.VERSION, type = Wire.REQUEST, method = method, id = id,
+        val plain = Envelope(v = Wire.VERSION, type = Wire.REQUEST, method = method, id = id,
             hostId = hostId, sessionId = sessionId, data = data)
+        val encrypted = crypto != null && method != Wire.EVENTS_REPLAY
+        val request = if (encrypted) requireNotNull(crypto).sealFrame(Wire.REQUEST,
+            EncryptedInner(method, sessionId, id, E2EECrypto.C2H, data)).copy(id = id) else plain
         val encoded = ProtocolJson.encodeToString(request)
         require(encoded.toByteArray(Charsets.UTF_8).size <= Wire.MAX_FRAME_BYTES) { "请求超过 Relay 消息大小限制" }
         val pending = connection.reserve(request)
         try {
             if (!connection.opened.await().send(encoded)) throw IOException("发送 Relay 请求时连接已关闭")
-            val response = withTimeout(55_000) { pending.await() }
+            val outer = withTimeout(55_000) { pending.await() }
+            val response = if (encrypted) {
+                if (outer.error != null && outer.data == null && outer.method == Wire.ENCRYPTED_FRAME) {
+                    // Relay routing failures can stop a request but cannot supply a plaintext result.
+                    throw IOException("加密请求未送达主机（${outer.error.code}）")
+                }
+                val inner = requireNotNull(crypto).openFrame(outer, id)
+                if (inner.method != method || inner.sessionId.orEmpty() != sessionId.orEmpty()) throw IOException("加密响应与请求不匹配")
+                outer.copy(data = inner.data, error = inner.error)
+            } else {
+                if (outer.method == Wire.ENCRYPTED_FRAME ||
+                    outer.error?.let { it.code == "forbidden" && it.message == "end-to-end encryption is required" } == true
+                ) throw IOException(E2EECrypto.PAIR_AGAIN)
+                outer
+            }
             response.error?.let { throw RelayException(it) }
             return response.data ?: throw IOException("Relay 回应缺少 data")
         } finally {
@@ -219,8 +243,12 @@ class RelaySocketManager(
         @Synchronized
         fun complete(frame: Envelope) {
             val waiting = pending[frame.id ?: return] ?: return
-            if (frame.method == waiting.request.method && frame.sessionId == waiting.request.sessionId) {
+            if (frame.method == Wire.ENCRYPTED_FRAME && waiting.request.method != Wire.EVENTS_REPLAY ||
+                frame.method == waiting.request.method && frame.sessionId == waiting.request.sessionId
+            ) {
                 waiting.result.complete(frame)
+            } else {
+                waiting.result.completeExceptionally(IOException("Relay 回应与请求不匹配"))
             }
         }
 

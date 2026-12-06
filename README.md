@@ -6,7 +6,7 @@
 
 AndroidAgy 是 Antigravity 的 Android 远程客户端。在手机上查看和接续 PC 会话，跟踪任务进度、审批工具调用，并在手机和工作区之间传输文件。
 
-**English summary.** Control Antigravity sessions from a native Android app. Connect over a trusted LAN or self-host an encrypted relay on Windows or Linux. QR pairing supports SPKI certificate pinning and works without Google Play Services.
+**English summary.** Control Antigravity sessions from a native Android app. Connect over LAN or through a shared, self-hosted relay. QR pairing distributes a separate end-to-end encryption key for each PC and works without Google Play Services.
 
 - [功能](#功能)
 - [快速开始](#快速开始)
@@ -21,6 +21,7 @@ AndroidAgy 是 Antigravity 的 Android 远程客户端。在手机上查看和�
 - 用 **/** 打开指令面板，搜索内置指令和 PC 上的插件、技能。
 - 双向传输图片和文件，单个文件限 20 MiB。可浏览 PC 工作区，在手机预览、保存或分享。
 - 公网中转支持 TLS 1.3 与 SPKI 证书公钥固定。原生 Relay 可为 IP 或域名生成自签名证书。
+- 独立主机密钥保护会话、截图和双向文件。多人可共用一个 Relay，手机也可连接不同 Relay 上的多台 PC。
 - 扫码配对使用 CameraX 和 ZXing，无需 Google Play Services 或 ML Kit。开启后台监控后可接收审批和任务完成通知。
 
 ## 快速开始
@@ -68,6 +69,16 @@ docker compose -f deploy/linux/docker-compose.yml up -d --build
 ~~~
 
 在 Antigravity PC 上，将同一注册密钥和 **wss://relay.example.com/ws/host** 配置到私有的 **.androidagy/vps.json**，再运行 **.\scripts\start-vps.ps1**。可参考 [配置模板](deploy/vps.example.json)。独立二进制与 systemd 的安装步骤、无域名原生加密部署及协议详见 [架构与部署](docs/ARCHITECTURE.md#build-and-operate)。
+
+### 4. 共享公网 Relay
+
+在 Relay 服务器启动时加上 `--open-enrollment --max-hosts 10000`，按部署方式配置 HTTPS。把启动日志中的 `agy-relay://v1?...` 链接发给 PC 用户。用户在运行 Antigravity 的电脑上启动：
+
+~~~powershell
+.\agy-bridge.exe --relay-link '<复制的 Relay 链接>'
+~~~
+
+在电脑打开本地配对页 `http://127.0.0.1:8788/pair`，用手机扫码或粘贴私密配对链接。升级 Bridge 后，请重新扫码来获取这台 PC 的加密密钥。Relay 链接可共享，配对二维码和 `agy-pair://` 链接应私下传递。协议和配额见 [共享 Relay 与端到端加密](docs/ARCHITECTURE.md#shared-relays-and-end-to-end-encryption)。
 
 ## Antigravity 自动启动插件
 

@@ -26,8 +26,8 @@ flowchart LR
     files --> bridge
 ```
 
-- **VPS relay**. The PC opens an outbound `wss://relay.example.com/ws/host`. Android uses the same public origin for REST and `wss://relay.example.com/ws/client`. TLS terminates at the relay or its Caddy reverse proxy. The VPS can read the messages it routes, including prompts, tool data, and transcripts. The PC needs outbound access to the relay.
-- **LAN direct**. The bridge starts an embedded relay on `0.0.0.0:8787` by default and advertises the PC's LAN IPv4 address. The PC connects to it through loopback. Android connects across the LAN using the QR origin. This transport is cleartext by default. Use a trusted LAN or a TLS reverse proxy with `--public-url https://your-lan-name`.
+- **VPS relay**. The PC opens an outbound `wss://relay.example.com/ws/host`. Android uses the same public origin for REST and `wss://relay.example.com/ws/client`. TLS protects credentials in transit. A separate Bridge–Android key encrypts content through the relay and any TLS proxy.
+- **LAN direct**. The bridge starts an embedded relay on `0.0.0.0:8787` by default and advertises the PC's LAN IPv4 address. The PC connects to it through loopback. Android connects across the LAN using the QR origin. Content remains end-to-end encrypted over HTTP/WS. TLS is needed to protect pairing and routing credentials from observation in transit.
 - The pairing page listens on `127.0.0.1:8788/pair` in both modes. It displays the QR and six-digit code, relay origin, expiry, and current host WebSocket status. The terminal prints the pairing code and a QR. **New pairing code** invalidates the previous unclaimed credential.
 - Desktop's CSRF token, its on-disk transcripts, and the ACP stdio connection are accessed on the PC. The bridge publishes normalized events and sends native engine responses as needed. A paired device can control the host's agent in the selected host directory and can act on Desktop conversations reachable from that profile.
 
@@ -38,6 +38,7 @@ The bridge generates a stable host ID and a random host credential in `<bridge-s
 | HTTP request | Authorization | Result |
 | --- | --- | --- |
 | `GET /api/v1/health` | Public | `200` with `{"status":"ok"}` |
+| `GET /api/v1/relay/info` | Public | `status`, `mode`, `openEnrollment`, and `e2eeSupported` |
 | `POST /api/v1/pair/create` | Host | `200` with `pairCode`, `pairToken`, `expiresAt`, and `qr` |
 | `POST /api/v1/pair/claim` | Pairing code or token | `200` with `deviceToken`, `deviceId`, `hostId`, `wsUrl`, and `expiresAt` |
 | `GET /api/v1/hosts` | Device JWT | `200` with `{"hosts":[HostInfo]}` for that token's host |
@@ -64,11 +65,28 @@ The `qr` object uses the following shape.
 }
 ```
 
-The scanned text is `agy-pair://v1?relayUrl=…&pairToken=…&hostId=…&hostName=…&expiresAt=…`. Query values are URL-encoded. Android POSTs to `/api/v1/pair/claim` at `relayUrl` with `{"pairToken":"…","deviceName":"Pixel"}`. For manual entry, the user supplies the displayed relay origin and the app sends `{"pairCode":"042715","deviceName":"Pixel"}`. Send JSON with `Content-Type: application/json`. The relay's configured origin determines `wsUrl`, including the `ws` or `wss` scheme.
+The scanned text is `agy-pair://v1?relayUrl=…&pairToken=…&hostId=…&hostName=…&expiresAt=…&e2eeKey=…`. Bridge adds `e2eeKey` and the local PC name to its own QR. The Relay-issued QR above contains routing data only. Android sends the pairing credential and device label to `/api/v1/pair/claim`, then checks that the returned host and socket origin match the QR. Manual pairing accepts the full private URI, or the origin, pairing code, and optional E2EE key.
 
 If the bridge is configured with a TLS pin, it adds `tlsPin` to the QR URI and the JSON payload. The pin is `sha256/` followed by the standard Base64 encoding of the SHA-256 digest of the leaf certificate's DER SubjectPublicKeyInfo. The bridge and Android verify the pin, the certificate validity dates, and the SAN for the requested hostname or IP. Android keeps the pin with the encrypted paired host profile and uses it for both HTTPS and WSS. The loopback bridge API exposes pairing status and the QR through `GET /api/status` and rotates the code with `POST /api/pair/rotate`. These local endpoints do not expose the relay enrollment key.
 
 The relay signs a device JWT using HS256, with audience `androidagy-mobile`, `sub` equal to the device ID, `hostId`, `iat`, and `exp`. A token lasts 365 days. REST and WebSocket authentication check the signature, dates, host binding, and current device record. Store the JWT in Keystore-backed Android storage and send it only in the Authorization header. Keep `relay.json` across restarts. It contains host and device records, pairing state, and the generated signing key. `AGY_RELAY_SIGNING_KEY` can supply a separate stable signing secret of at least 32 bytes. Rotating the effective signing key or losing the store requires re-pairing. Revocation closes current sockets for the device. After revocation or expiration, claim a new pairing to obtain a new token. Each pairing produces a host-scoped token, so an app paired to multiple PCs stores a token and opens a socket for each host.
+
+## Shared relays and end-to-end encryption
+
+Start a public multi-tenant relay with `agy-relay --open-enrollment --max-hosts 10000`. Add the usual TLS and public-origin flags. Relay prints `agy-relay://v1?url=<origin>&tlsPin=<optional pin>`. Closed relays can include `enroll=<key>` in a private link. The Antigravity PC runs `agy-bridge --relay-link '<link>'` or sets `AGY_RELAY_LINK`. A plain HTTP(S) origin is also accepted. The shareable relay link contains neither a pairing credential nor an E2EE key.
+
+Open enrollment admits up to ten newly registered hosts per source IP per hour. Each host chooses a random credential and changes to an existing host require that credential. The IP is the TCP peer observed by Relay. Behind a reverse proxy, newly enrolled hosts share the proxy's limit. The host cap applies on first registration. Device tokens, replay buffers, and attachment access are scoped to a single host. Open relays route encrypted content frames and accept only the opaque encoding for staged files.
+
+Bridge generates a random 32-byte AES key per persisted host identity. The key is unpadded Base64URL and is available only in the Bridge's private state and local pairing QR. Android stores a separate key for each PC in its Keystore-encrypted host profile. Compare the first eight uppercase hex characters of SHA-256 of the raw key using the local pairing page when verifying the pairing out of band. Treat the QR and private pairing URI as credentials. Upgraded Bridges require encrypted RPCs, so previously paired devices need to scan again.
+
+The outer JSON envelope carries `method: "e2ee.frame"` and `data: {"v":1,"n":"…","ct":"…"}`. The nonce is a fresh random 12-byte value. Both fields use unpadded Base64URL. The ciphertext includes a 16-byte AES-256-GCM tag. The decrypted JSON holds `method`, optional `sessionId`, optional `reqId`, `dir` (`c2h` or `h2c`), and optional `data` and `error`. A request and its response carry the same authenticated `reqId`. The outer ID and sequence number are Relay-controlled and are excluded from the AAD.
+
+- Session bucket for a nonempty ID is `"b_" + base64url(HMAC-SHA256(key, "agy-e2ee-bucket-v1:" + sessionId)[:16])`. A host-wide request uses an empty bucket.
+- Frame AAD is the UTF-8 string `agy-e2ee-frame-v1|<hostId>|<envelopeType>|<bucket>`. Receivers check the direction and recompute the bucket. Android also checks the response against the expected request ID and method.
+- `events.replay` is a Relay request with the opaque bucket and cursor. Its retained events are encrypted and individually authenticated by Android before application. Relay also sends plaintext host presence and transport failures. Neither is a content response.
+- In both directions, attachment bodies contain `AGYE`, version byte `01`, a random 12-byte nonce, and the AES-GCM ciphertext plus tag. AAD is `agy-e2ee-blob-v1|<hostId>|<direction>`. Relay handles the blob as `encrypted.bin` and `application/octet-stream`. The real filename, MIME type, plaintext size, and Base64URL SHA-256 of the ciphertext travel in the encrypted file reference. Receivers verify the digest and GCM tag before exposing the file. Staging allows the encryption overhead in addition to the 20 MiB file limit, with 32 MiB and 16 staged files per host inside the global quota.
+
+Relay can observe credentials it issues or authenticates, message timing, size, and the relationship between opaque routing identifiers. It can delay or drop traffic. It cannot decrypt or forge authenticated content without the host's E2EE key. Bridge keeps a bounded duplicate-request window across socket reconnects in the same process. The static per-host key does not provide forward secrecy after key compromise.
 
 ## WebSocket protocol v1
 
@@ -85,6 +103,8 @@ One UTF-8 JSON object per text message, up to 2 MiB. `v` is the integer `1`. `ty
 | `seq` | number | Relay-assigned cursor on buffered session events. Decode as Kotlin `Long`. |
 | `data` | JSON | Method-specific input or successful result. Decode this as `JsonElement` until dispatch. |
 | `error` | object | `{"code":"…","message":"…"}` on failed responses. |
+
+These are logical messages before Bridge and Android apply the encrypted framing.
 
 ```json
 {"v":1,"type":"request","id":"a42","method":"sessions.send","hostId":"host-example","sessionId":"session-example","data":{"text":"Summarize this repository"}}
@@ -130,13 +150,13 @@ Successful mutations that do not return a summary return `{}`. A send acknowledg
 
 ### Attachments
 
-Upload each file with `POST /api/v1/attachments` and the device's Bearer JWT. Use `multipart/form-data` with one `file` part, or send the raw bytes with `X-AGY-Filename` and `X-AGY-Mime` (or `Content-Type`). The relay sanitizes the filename and returns a reference:
+Upload each file with `POST /api/v1/attachments` and the device's Bearer JWT. E2EE clients send the opaque blob in the raw request body. Closed relays also support legacy multipart uploads with one `file` part, or a raw body with `X-AGY-Filename` and `X-AGY-Mime` (or `Content-Type`). The Relay returns a reference to what it staged:
 
 ```json
 {"id":"opaque-id","name":"build log.txt","mimeType":"text/plain","size":4812,"kind":"file"}
 ```
 
-`AttachmentRef` contains `id`, `name`, `mimeType`, `size` in bytes, `kind` (`image` or `file`), and optional `localPath`. The file limit is 20 MiB and an oversized body returns HTTP `413` with `payload_too_large`. Staging uses memory for up to five minutes and is limited to 128 MiB and 256 slots per relay. A full queue returns HTTP `503` with `busy`. File bytes travel over REST, so the 2 MiB WebSocket limit still applies to command metadata only.
+`AttachmentRef` contains `id`, `name`, `mimeType`, `size` in bytes, `kind` (`image` or `file`), and optional `localPath`. E2EE clients use the opaque HTTP blob and encrypted reference described above. The file limit is 20 MiB and an oversized body returns HTTP `413` with `payload_too_large`. Staging uses memory for up to five minutes and is limited to 128 MiB and 256 slots per relay. A full queue returns HTTP `503` with `busy`. File bytes travel over REST, so the 2 MiB WebSocket limit applies to command metadata.
 
 Send the references in `sessions.send.data.attachments`, or in `sessions.create.data.attachments` alongside the optional `prompt`. The bridge fetches the IDs with `GET /api/v1/attachments/{id}`, its host Bearer credential, and `X-AGY-Host-ID`. A GET for the paired host returns `Content-Disposition`, `Content-Type`, `Content-Length`, and the file bytes. Staging is deleted after a successful transfer. A failed transfer leaves the entry available within its TTL. Missing, expired, consumed, and differently scoped IDs return HTTP `404`. A concurrent download returns HTTP `409`. Android uploads fresh references when retrying a send because the first attempt can consume a staged file before an engine reports failure.
 
@@ -352,7 +372,7 @@ Transfer `bridge-vps.json` privately to the Antigravity PC as `.androidagy/vps.j
 .\scripts\start-vps.ps1 -Workspace 'C:\path\to\your-project'
 ```
 
-Android accepts paired HTTP/WS origins for literal IPv4, localhost, and local IPv6. Domain-based public origins require HTTPS/WSS. The origin returned by pairing must match the protocol clients can use to reach the relay. HTTP/WS carries device credentials and transferred bytes in cleartext.
+Android accepts paired HTTP/WS origins for literal IPv4, localhost, and local IPv6. Domain-based public origins require HTTPS/WSS. The origin returned by pairing must match the protocol clients can use to reach the relay. HTTP/WS exposes device credentials in transit while E2EE protects the content.
 
 ## Local verification
 

@@ -18,6 +18,14 @@ import (
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
+func transcriptEvents(id string, line []byte) ([]protocol.TimelineEvent, error) {
+	step, present, err := decodeTranscriptStep(line)
+	if !present || err != nil {
+		return nil, err
+	}
+	return step.events(id), nil
+}
+
 func eventTypes(events []protocol.TimelineEvent) []protocol.EventType {
 	types := make([]protocol.EventType, 0, len(events))
 	for _, event := range events {
@@ -64,7 +72,7 @@ func TestTranscriptNormalizationAndHistory(t *testing.T) {
 	if text := events[2]; text.Text != "done soon" || text.Model != "model-one" || *text.InputTokens != 10 || *text.OutputTokens != 20 {
 		t.Errorf("unexpected text event: %+v", text)
 	}
-	if call, diff := events[3], events[4]; call.ToolCallID != "1.0" || diff.ToolCallID != call.ToolCallID || diff.Status != "pending" || string(diff.Data) != `{"newText":"after","oldText":"before","path":"main.go"}` {
+	if call, diff := events[3], events[4]; call.ToolCallID != "1.0" || call.Status != "completed" || diff.ToolCallID != call.ToolCallID || diff.Status != "pending" || string(diff.Data) != `{"newText":"after","oldText":"before","path":"main.go"}` {
 		t.Errorf("unexpected edit events: %+v, %+v", call, diff)
 	}
 	if events[5].Status != "completed" || events[6].Text != "an error" {
@@ -77,6 +85,41 @@ func TestTranscriptNormalizationAndHistory(t *testing.T) {
 	assertEventTypes(t, last, protocol.EventToolUpdate, protocol.EventError)
 }
 
+func TestTranscriptToolResultsReconcilePlannerCalls(t *testing.T) {
+	client := New(t.TempDir())
+	path, err := client.transcriptPath("session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{
+		`{"step_index":5,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file"},{"name":"list_files"}]}`,
+		`{"step_index":6,"type":"GENERIC","status":"ERROR","content":"read failed"}`,
+		`{"step_index":7,"type":"GENERIC","status":"DONE","content":"listed files"}`,
+		`{"step_index":8,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"inspect"}]}`,
+		`{"step_index":9,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"in progress"}]}`,
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	history, err := client.History("session", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEventTypes(t, history, protocol.EventToolCall, protocol.EventToolCall, protocol.EventToolUpdate,
+		protocol.EventError, protocol.EventToolUpdate, protocol.EventToolCall, protocol.EventToolCall)
+	if history[0].Status != "failed" || history[1].Status != "completed" || history[5].Status != "completed" || history[6].Status != "pending" {
+		t.Fatalf("unexpected tool statuses: %+v", history)
+	}
+	before := 2 // Both results follow the page cursor.
+	page, more, next, err := client.HistoryPage("session", 1, &before)
+	if err != nil || len(page) != 1 || page[0].ToolCallID != "5.1" || page[0].Status != "completed" || !more || next == nil || *next != 1 {
+		t.Fatalf("tool on preceding page lost its result: %+v, %t, %v, %v", page, more, next, err)
+	}
+}
+
 func TestTranscriptStepKeepsDistinctToolCalls(t *testing.T) {
 	events, err := transcriptEvents("desktop-session", []byte(`{"step_index":7,"type":"PLANNER_RESPONSE","tool_calls":[{"id":"first","name":"read_file"},{"id":"second","name":"read_file"}]}`))
 	if err != nil || len(events) != 2 {
@@ -85,6 +128,18 @@ func TestTranscriptStepKeepsDistinctToolCalls(t *testing.T) {
 	if events[0].ToolCallID != "first" || events[0].StepIndex == nil || *events[0].StepIndex != 7 ||
 		events[1].ToolCallID != "second" || events[1].StepIndex != nil {
 		t.Fatalf("same-step calls must remain distinct: %+v", events)
+	}
+}
+
+func TestTrajectoryToolFailureKeepsItsTerminalStatus(t *testing.T) {
+	for _, status := range []string{"CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_STATUS_FAILED"} {
+		step := trajectoryHistoryStep{Type: "CORTEX_STEP_TYPE_VIEW_FILE", Status: status}
+		step.Metadata.ToolCall.ID, step.Metadata.ToolCall.Name = "read-1", "view_file"
+		events := step.events("session", 1)
+		assertEventTypes(t, events, protocol.EventToolCall)
+		if events[0].ToolCallID != "read-1" || events[0].Status != "failed" {
+			t.Fatalf("unexpected trajectory tool failure for %s: %+v", status, events)
+		}
 	}
 }
 

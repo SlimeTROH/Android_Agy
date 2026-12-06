@@ -11,11 +11,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/androidagy/androidagy/internal/auth"
 	"github.com/androidagy/androidagy/internal/relay"
+	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
 func main() {
@@ -30,6 +32,9 @@ func main() {
 	flag.StringVar(&options.keyPath, "tls-key", "", "private key PEM file for native TLS")
 	flag.BoolVar(&options.autoEnrollment, "auto-enrollment-key", false, "generate and persist an enrollment key if none is supplied")
 	flag.StringVar(&options.configPath, "write-bridge-config", "", "write a private bridge configuration JSON file to this path")
+	open, _ := strconv.ParseBool(os.Getenv("AGY_RELAY_OPEN_ENROLLMENT"))
+	flag.BoolVar(&options.openEnrollment, "open-enrollment", open, "allow hosts to enroll with their own credentials")
+	flag.IntVar(&options.maxHosts, "max-hosts", 10000, "maximum registered hosts")
 	flag.Parse()
 	if options.enrollment == "" {
 		options.enrollment = os.Getenv("AGY_RELAY_ENROLLMENT_KEY")
@@ -55,7 +60,8 @@ func run(ctx context.Context, listener net.Listener, options relayOptions) error
 	if err != nil {
 		return err
 	}
-	hub, err := relay.New(relay.Config{Store: store, EnrollmentKey: settings.EnrollmentKey, PublicURL: settings.PublicURL, Mode: "relay"})
+	hub, err := relay.New(relay.Config{Store: store, EnrollmentKey: settings.EnrollmentKey, PublicURL: settings.PublicURL,
+		Mode: "relay", OpenEnrollment: options.openEnrollment, MaxHosts: options.maxHosts})
 	if err != nil {
 		return err
 	}
@@ -92,6 +98,11 @@ func run(ctx context.Context, listener net.Listener, options relayOptions) error
 	if settings.TLSPin != "" {
 		log.Printf("Relay TLS SPKI tlsPin=%s", settings.TLSPin)
 	}
+	link := protocol.RelayLink{PublicURL: settings.PublicURL, TLSPin: settings.TLSPin}
+	if !options.openEnrollment {
+		link.EnrollmentKey = settings.EnrollmentKey
+	}
+	log.Printf("RelayLink %s", link)
 	select {
 	case err := <-done:
 		if errors.Is(err, http.ErrServerClosed) {

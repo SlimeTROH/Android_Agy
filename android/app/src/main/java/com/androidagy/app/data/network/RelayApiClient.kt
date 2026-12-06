@@ -19,6 +19,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -32,6 +33,7 @@ import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -143,20 +145,42 @@ class RelayApiClient internal constructor(
         relayUrl: String,
         deviceToken: String,
         source: UploadSource,
+        crypto: E2EECrypto? = null,
         onProgress: (uploaded: Long, total: Long?) -> Unit = { _, _ -> },
     ): AttachmentRef {
-        val file = AttachmentUploadBody(source, onProgress)
-        val multipart = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("file", source.name, file)
-            .build()
-        val request = Request.Builder()
+        val builder = Request.Builder()
             .url(RelayAddresses.origin(relayUrl).newBuilder().addPathSegments("api/v1/attachments").build())
             .header("Authorization", "Bearer $deviceToken")
-            .post(multipart)
-            .build()
+        var sealed: ByteArray? = null
+        if (crypto != null) {
+            val blob = withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                val plain = source.readForEncryption { context.ensureActive() }
+                try {
+                    crypto.sealBlob(plain, E2EECrypto.C2H)
+                } finally {
+                    plain.fill(0)
+                }
+            }
+            sealed = blob
+            val size = blob.size.toLong() - E2EECrypto.BLOB_OVERHEAD
+            val opaque = UploadSource(E2EECrypto.ENCRYPTED_NAME, E2EECrypto.ENCRYPTED_MIME, blob.size.toLong()) { blob.inputStream() }
+            val body = AttachmentUploadBody(opaque, Wire.MAX_ATTACHMENT_BYTES + E2EECrypto.BLOB_OVERHEAD) { sent, _ ->
+                onProgress((sent - E2EECrypto.BLOB_OVERHEAD).coerceIn(0, size), size)
+            }
+            builder.header("X-AGY-Filename", E2EECrypto.ENCRYPTED_NAME).post(body)
+        } else {
+            val file = AttachmentUploadBody(source, onProgress = onProgress)
+            builder.post(MultipartBody.Builder().setType(MultipartBody.FORM).addFormDataPart("file", source.name, file).build())
+        }
         return try {
-            read(request, uploadClient)
+            val staged = read<AttachmentRef>(builder.build(), uploadClient)
+            if (sealed == null) staged else {
+                require(staged.id.isNotBlank() && staged.size == sealed.size.toLong()) { "Relay 返回了无效的加密附件编号" }
+                val mediaType = source.mimeType.toMediaTypeOrNull()?.toString() ?: E2EECrypto.ENCRYPTED_MIME
+                AttachmentRef(staged.id, source.name, mediaType, sealed.size.toLong() - E2EECrypto.BLOB_OVERHEAD,
+                    if (mediaType.startsWith("image/")) "image" else "file", ciphertextSha256 = E2EECrypto.blobDigest(sealed))
+            }
         } catch (error: RelayException) {
             if (error.httpStatus == 413) throw RelayException(error.wireError.copy(message = ATTACHMENT_SIZE_ERROR), 413)
             throw error
@@ -169,6 +193,8 @@ class RelayApiClient internal constructor(
         deviceToken: String,
         attachmentId: String,
         destFile: File,
+        crypto: E2EECrypto? = null,
+        reference: AttachmentRef? = null,
         onProgress: (downloaded: Long, total: Long?) -> Unit = { _, _ -> },
     ) {
         require(attachmentId.isNotEmpty() && attachmentId.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }) {
@@ -182,6 +208,17 @@ class RelayApiClient internal constructor(
             .build()
         val context = currentCoroutineContext()
         context.ensureActive()
+        require(crypto == null || (reference?.id == attachmentId && !reference.ciphertextSha256.isNullOrBlank())) {
+            "缺少加密附件的验证信息"
+        }
+        val limit = Wire.MAX_ATTACHMENT_BYTES + if (crypto == null) 0 else E2EECrypto.BLOB_OVERHEAD
+        fun progress(received: Long, knownTotal: Long?) {
+            if (crypto == null) onProgress(received, knownTotal)
+            else {
+                val size = requireNotNull(reference).size
+                onProgress((received - E2EECrypto.BLOB_OVERHEAD).coerceIn(0, size), size)
+            }
+        }
         val destination = destFile.absoluteFile.toPath()
         val partial = Files.createTempFile(destination.parent, ".download-", ".part")
         val workerDone = CompletableDeferred<Unit>()
@@ -190,10 +227,10 @@ class RelayApiClient internal constructor(
                 if (!reply.isSuccessful) reply.readResponseText()
                 val body = reply.body ?: throw IOException("Relay 未返回附件内容")
                 val total = body.contentLength().takeIf { it >= 0 }
-                if (total != null && total > Wire.MAX_ATTACHMENT_BYTES) throw IOException(ATTACHMENT_SIZE_ERROR)
+                if (total != null && total > limit) throw IOException(ATTACHMENT_SIZE_ERROR)
                 var received = 0L
                 var reported = 0L
-                onProgress(received, total)
+                progress(received, total)
                 body.byteStream().use { input ->
                     Files.newOutputStream(partial).use { output ->
                         val buffer = ByteArray(8192)
@@ -202,17 +239,32 @@ class RelayApiClient internal constructor(
                             val count = input.read(buffer)
                             if (count == -1) break
                             received += count
-                            if (received > Wire.MAX_ATTACHMENT_BYTES) throw IOException(ATTACHMENT_SIZE_ERROR)
+                            if (received > limit) throw IOException(ATTACHMENT_SIZE_ERROR)
                             output.write(buffer, 0, count)
                             if (received - reported >= 64L * 1024) {
-                                onProgress(received, total)
+                                progress(received, total)
                                 reported = received
                             }
                         }
                     }
                 }
                 if (total != null && total != received) throw IOException("附件内容不完整，请重新下载")
-                if (received != reported) onProgress(received, total)
+                if (received != reported) progress(received, total)
+            }
+            context.ensureActive()
+            if (crypto != null) withContext(Dispatchers.IO) {
+                val ciphertext = Files.readAllBytes(partial)
+                if (E2EECrypto.blobDigest(ciphertext) != reference?.ciphertextSha256) {
+                    throw IOException("加密附件与原始文件引用不匹配")
+                }
+                val plain = crypto.openBlob(ciphertext, E2EECrypto.H2C)
+                try {
+                    if (plain.size.toLong() != requireNotNull(reference).size) throw IOException("加密附件大小不匹配")
+                    context.ensureActive()
+                    Files.write(partial, plain)
+                } finally {
+                    plain.fill(0)
+                }
             }
             context.ensureActive()
             Files.move(partial, destination, StandardCopyOption.REPLACE_EXISTING)

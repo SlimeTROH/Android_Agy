@@ -120,6 +120,7 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 	var history protocol.SessionDetail
 	var live []protocol.TimelineEvent
 	observe := func(frame protocol.Envelope) {
+		frame = smokeOpen(t, hostID, frame, "")
 		if frame.Method == protocol.MethodTimelineEvent && frame.SessionID == id {
 			var event protocol.TimelineEvent
 			if err := json.Unmarshal(frame.Data, &event); err != nil {
@@ -188,7 +189,7 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 	t.Log("Desktop kept ownership despite the idle ACP record, preserved history, updated the preset, and emitted one live turn")
 }
 
-func connectDisposableBridge(t *testing.T, root, stateDir, workspace, cli string) (*websocket.Conn, string) {
+func connectDisposableBridge(t *testing.T, root, stateDir, workspace, cli string) (*websocket.Conn, identity) {
 	t.Helper()
 	dir := t.TempDir()
 	address := freeAddress(t)
@@ -220,10 +221,14 @@ func connectDisposableBridge(t *testing.T, root, stateDir, workspace, cli string
 	if err != nil {
 		t.Fatal(err)
 	}
-	return conn, claim.HostID
+	host, err := loadIdentity(filepath.Join(stateDir, "host.json"))
+	if err != nil || host.ID != claim.HostID {
+		t.Fatalf("disposable bridge identity: %v", err)
+	}
+	return conn, host
 }
 
-func smokeAssertSingleSession(t *testing.T, conn *websocket.Conn, hostID, sessionID string) {
+func smokeAssertSingleSession(t *testing.T, conn *websocket.Conn, hostID identity, sessionID string) {
 	t.Helper()
 	var list protocol.SessionsList
 	smokeCall(t, conn, hostID, "", protocol.MethodSessionsList, nil, &list)

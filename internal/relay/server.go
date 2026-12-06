@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"sync"
@@ -25,6 +26,8 @@ const (
 type Config struct {
 	Store          *auth.Store
 	EnrollmentKey  string
+	OpenEnrollment bool
+	MaxHosts       int
 	PublicURL      string
 	Mode           string
 	ReplayEvents   int
@@ -53,16 +56,20 @@ type Server struct {
 	handler   http.Handler
 	upgrader  websocket.Upgrader
 
-	mu          sync.Mutex
-	hosts       map[string]*hostState
-	clients     map[*peer]struct{}
-	pending     map[string]pendingRequest
-	nextRequest uint64
-	closed      bool
-	stop        chan struct{}
-	claimLimits map[string]claimLimit
-	attachments attachmentStore
+	mu           sync.Mutex
+	hosts        map[string]*hostState
+	clients      map[*peer]struct{}
+	pending      map[string]pendingRequest
+	nextRequest  uint64
+	closed       bool
+	stop         chan struct{}
+	claimLimits  map[string]claimLimit
+	attachments  attachmentStore
+	enrollmentMu sync.Mutex
+	enrollLimits map[string]claimLimit
 }
+
+var errEnrollmentRate = errors.New("too many host enrollments from this IP")
 
 func New(config Config) (*Server, error) {
 	if config.Store == nil {
@@ -91,6 +98,9 @@ func New(config Config) (*Server, error) {
 	if config.ReplaySessions <= 0 {
 		config.ReplaySessions = defaultReplaySessions
 	}
+	if config.MaxHosts <= 0 {
+		config.MaxHosts = 10000
+	}
 	base.Path = ""
 	publicURL := base.String()
 	base.Path = "/ws/client"
@@ -103,9 +113,11 @@ func New(config Config) (*Server, error) {
 		config: config, publicURL: publicURL, clientURL: base.String(),
 		hosts: make(map[string]*hostState), clients: make(map[*peer]struct{}),
 		pending: make(map[string]pendingRequest), stop: make(chan struct{}), claimLimits: make(map[string]claimLimit),
+		enrollLimits: make(map[string]claimLimit),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", server.health)
+	mux.HandleFunc("GET /api/v1/relay/info", server.info)
 	mux.HandleFunc("GET /api/v1/hosts", server.listHosts)
 	mux.HandleFunc("POST /api/v1/pair/create", server.createPairing)
 	mux.HandleFunc("POST /api/v1/pair/claim", server.claimPairing)
@@ -147,11 +159,40 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) authenticateHost(r *http.Request, id, name string) (auth.Host, error) {
+	secret := bearerToken(r)
 	key := r.Header.Get(protocol.HeaderEnrollmentKey)
 	expected := sha256.Sum256([]byte(s.config.EnrollmentKey))
 	provided := sha256.Sum256([]byte(key))
 	allowEnroll := s.config.EnrollmentKey != "" && subtle.ConstantTimeCompare(expected[:], provided[:]) == 1
-	return s.config.Store.AuthenticateHost(id, name, bearerToken(r), allowEnroll)
+	if !s.config.OpenEnrollment {
+		return s.config.Store.AuthenticateHost(id, name, secret, allowEnroll, s.config.MaxHosts)
+	}
+	s.enrollmentMu.Lock()
+	defer s.enrollmentMu.Unlock()
+	if _, exists := s.config.Store.Host(id); exists {
+		return s.config.Store.AuthenticateHost(id, name, secret, false)
+	}
+	if r.URL.Path != "/ws/host" && r.URL.Path != "/api/v1/pair/create" {
+		return auth.Host{}, auth.ErrUnauthorized
+	}
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return auth.Host{}, auth.ErrUnauthorized
+	}
+	limit := s.enrollLimits[ip]
+	now := time.Now()
+	if !now.Before(limit.reset) {
+		limit = claimLimit{reset: now.Add(time.Hour)}
+	}
+	if limit.count >= 10 {
+		return auth.Host{}, errEnrollmentRate
+	}
+	host, err := s.config.Store.AuthenticateHost(id, name, secret, true, s.config.MaxHosts)
+	if err == nil {
+		limit.count++
+		s.enrollLimits[ip] = limit
+	}
+	return host, err
 }
 
 func (s *Server) hostInfoLocked(hostID string) protocol.HostInfo {
@@ -180,6 +221,13 @@ func (s *Server) expire() {
 			return
 		case now := <-ticker.C:
 			s.attachments.expire(now)
+			s.enrollmentMu.Lock()
+			for ip, limit := range s.enrollLimits {
+				if !now.Before(limit.reset) {
+					delete(s.enrollLimits, ip)
+				}
+			}
+			s.enrollmentMu.Unlock()
 			s.mu.Lock()
 			for id, pending := range s.pending {
 				if !now.Before(pending.deadline) {

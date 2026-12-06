@@ -31,6 +31,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -41,34 +43,80 @@ class AgyMonitorService : Service() {
     private val agy get() = application as AgyApplication
     private val manager get() = getSystemService(NotificationManager::class.java)
     private val approvalNotifications = mutableMapOf<String, Int>()
+    private val approvalsInFlight = mutableSetOf<ApprovalNotificationKey>()
     private var started = false
+    private var observing = false
+    private var latestStartId = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!agy.settings.value.backgroundEnabled) {
+        latestStartId = startId
+        val backgroundEnabled = agy.settings.value.backgroundEnabled
+        if (!backgroundEnabled && intent?.action != ACTION_APPROVAL_DECISION) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+
         if (!started) {
             createChannels(manager)
             val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
             ServiceCompat.startForeground(this, STATUS_ID, statusNotification(0, 0), type)
             started = true
-            agy.setForegroundMonitor(true)
+        }
+        if (backgroundEnabled && !observing) {
+            observing = true
             observeConnections()
             observeForegroundSession()
             observeApprovals()
             observeTaskEvents()
         }
-        return START_STICKY
+
+        intent?.let { parseApprovalNotificationAction(it.action, it::getStringExtra) }
+            ?.let(::handleApprovalDecision)
+        stopIfTemporary()
+        return if (backgroundEnabled) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun handleApprovalDecision(action: ApprovalNotificationAction) {
+        val key = action.key
+        if (!approvalsInFlight.add(key)) return
+        val tag = key.tag
+        val id = approvalNotifications.remove(tag) ?: alertNotificationId(tag)
+        manager.cancel(tag, id)
+
+        scope.launch {
+            try {
+                agy.repository.respondPermission(key.hostId, key.sessionId, key.permissionId, action.decision.value)
+            } catch (failure: Exception) {
+                // A request timeout can occur while the service itself remains active.
+                currentCoroutineContext().ensureActive()
+                if (!agy.repository.isForegroundSession(key.hostId, key.sessionId)) {
+                    val fallback = alert(tag, "审批发送失败", "请点此进入对话处理", key.hostId, key.sessionId)
+                    if (updateNotification(tag, id, fallback) && observing &&
+                        agy.repository.state.value.pendingApprovals.any {
+                            it.hostId == key.hostId && it.event.sessionId == key.sessionId &&
+                                it.event.permissionId == key.permissionId
+                        }
+                    ) {
+                        approvalNotifications[tag] = id
+                    }
+                }
+            } finally {
+                approvalsInFlight.remove(key)
+                stopIfTemporary()
+            }
+        }
+    }
+
+    private fun stopIfTemporary() {
+        if (!agy.settings.value.backgroundEnabled && approvalsInFlight.isEmpty()) stopSelf(latestStartId)
     }
 
     override fun onDestroy() {
         scope.cancel()
         approvalNotifications.forEach { (tag, id) -> manager.cancel(tag, id) }
         approvalNotifications.clear()
-        agy.setForegroundMonitor(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -109,7 +157,9 @@ class AgyMonitorService : Service() {
                     val permissionId = event.permissionId?.takeIf(String::isNotBlank) ?: continue
                     val kind = event.alertKind()
                     if (kind != TaskAlertKind.APPROVAL && kind != TaskAlertKind.CHOICE) continue
-                    val tag = "approval/${approval.hostId}/${event.sessionId}/$permissionId"
+                    val key = ApprovalNotificationKey(approval.hostId, event.sessionId, permissionId)
+                    if (key in approvalsInFlight) continue
+                    val tag = key.tag
                     val existingId = approvalNotifications[tag]
                     if (existingId != null) {
                         current[tag] = existingId
@@ -117,7 +167,10 @@ class AgyMonitorService : Service() {
                     }
                     val summary = agy.repository.state.value.hostStates[approval.hostId]?.sessions?.get(event.sessionId)?.summary
                     val display = formatAlertDisplay(kind, event.sessionId, summary, event.title)
-                    val notice = alert(tag, display.title, display.detail, approval.hostId, event.sessionId)
+                    val actions = quickApprovalDecisions(kind).map { decision ->
+                        approvalAction(ApprovalNotificationAction(key, decision))
+                    }
+                    val notice = alert(tag, display.title, display.detail, approval.hostId, event.sessionId, actions)
                     val id = alertNotificationId(tag)
                     if (updateNotification(tag, id, notice)) current[tag] = id
                 }
@@ -159,8 +212,22 @@ class AgyMonitorService : Service() {
             .build()
     }
 
-    private fun alert(tag: String, title: String, detail: String, hostId: String, sessionId: String): Notification =
-        buildAlert(this, tag, title, detail, MainActivity.sessionIntent(this, hostId, sessionId))
+    private fun approvalAction(action: ApprovalNotificationAction): NotificationCompat.Action {
+        val intent = Intent(this, AgyMonitorService::class.java).setAction(ACTION_APPROVAL_DECISION)
+        for ((name, value) in action.extras()) intent.putExtra(name, value)
+        val pending = PendingIntent.getForegroundService(this, action.requestCode, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return NotificationCompat.Action.Builder(0, action.decision.label, pending).build()
+    }
+
+    private fun alert(
+        tag: String,
+        title: String,
+        detail: String,
+        hostId: String,
+        sessionId: String,
+        actions: List<NotificationCompat.Action> = emptyList(),
+    ): Notification = buildAlert(this, tag, title, detail, MainActivity.sessionIntent(this, hostId, sessionId), actions)
 
     @SuppressLint("MissingPermission")
     private fun updateNotification(tag: String?, id: Int, notification: Notification): Boolean {
@@ -203,7 +270,14 @@ class AgyMonitorService : Service() {
 
         private fun alertNotificationId(tag: String): Int = tag.hashCode()
 
-        private fun buildAlert(context: Context, tag: String, title: String, detail: String, launch: Intent): Notification {
+        private fun buildAlert(
+            context: Context,
+            tag: String,
+            title: String,
+            detail: String,
+            launch: Intent,
+            actions: List<NotificationCompat.Action> = emptyList(),
+        ): Notification {
             val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             val pending = PendingIntent.getActivity(context, tag.hashCode(), launch, flags)
             return NotificationCompat.Builder(context, CHANNEL_ALERTS)
@@ -221,6 +295,7 @@ class AgyMonitorService : Service() {
                 .setShowWhen(true)
                 .setOnlyAlertOnce(false)
                 .setAutoCancel(true)
+                .apply { actions.forEach { addAction(it) } }
                 .build()
         }
 

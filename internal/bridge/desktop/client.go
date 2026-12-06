@@ -101,7 +101,7 @@ func (c conversation) summary() protocol.SessionSummary {
 	_ = json.Unmarshal(c.Annotations["title"], &title)
 	_ = json.Unmarshal(c.Annotations["archived"], &archived)
 	_ = json.Unmarshal(c.Annotations["permissionPreset"], &preset)
-	var mode string
+	mode := "default"
 	for _, entry := range permissionPresets {
 		if entry.preset == preset {
 			mode = entry.mode
@@ -119,7 +119,8 @@ func (c conversation) summary() protocol.SessionSummary {
 	return protocol.SessionSummary{
 		ID: c.ID, Engine: protocol.EngineDesktop, Title: title,
 		ProjectID: projectID, Archived: archived, Status: status,
-		CreatedAt: c.Metadata.CreateTime, UpdatedAt: c.State.UpdateTime, Mode: mode, AvailableModes: AvailableModes(),
+		CreatedAt: c.Metadata.CreateTime, UpdatedAt: c.State.UpdateTime, Mode: mode,
+		AvailableModes: AvailableModes(), ApprovalPolicy: ApprovalForMode(mode),
 	}
 }
 
@@ -333,6 +334,14 @@ func AvailableModes() []string {
 // SupportsMode reports whether Desktop can handle the requested execution mode.
 func SupportsMode(mode string) bool {
 	return mode == "" || permissionPreset(mode) != ""
+}
+
+// ApprovalForMode reflects the Desktop execution preset in the session protocol.
+func ApprovalForMode(mode string) protocol.ApprovalPolicy {
+	if mode == "auto" || mode == "turbo" {
+		return protocol.ApprovalAuto
+	}
+	return protocol.ApprovalAsk
 }
 
 func permissionPreset(mode string) string {

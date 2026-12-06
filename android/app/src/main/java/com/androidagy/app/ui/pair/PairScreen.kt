@@ -58,11 +58,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.androidagy.app.data.network.E2EECrypto
 import com.androidagy.app.data.network.RelayAddresses
 import com.androidagy.app.data.protocol.PairQrParser
 import com.androidagy.app.ui.dashboard.InlineError
@@ -74,7 +77,10 @@ data class PairClaimInput(
     val deviceName: String,
     val rawQr: String? = null,
     val tlsPin: String? = null,
-)
+    val e2eeKey: String? = null,
+) {
+    override fun toString(): String = "PairClaimInput"
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -89,9 +95,10 @@ fun PairScreen(
     val hasCamera = remember(context) { context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) }
     var scannerTab by rememberSaveable { mutableStateOf(hasCamera) }
     var deviceName by rememberSaveable { mutableStateOf(Build.MODEL.trim().take(64).ifBlank { "Android" }) }
-    var url by rememberSaveable { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
     var tlsPin by rememberSaveable { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
+    var e2eeKey by remember { mutableStateOf("") }
     var scanEnabled by remember { mutableStateOf(false) }
     var permissionGranted by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
@@ -235,11 +242,13 @@ fun PairScreen(
                     url = url,
                     code = code,
                     tlsPin = tlsPin,
+                    e2eeKey = e2eeKey,
                     deviceName = deviceName,
                     pairing = pairing,
                     onUrl = { url = it },
                     onCode = { code = it },
                     onTlsPin = { tlsPin = it },
+                    onE2EEKey = { e2eeKey = it },
                     onClaim = onClaim,
                 )
             }
@@ -252,54 +261,85 @@ private fun ManualPairForm(
     url: String,
     code: String,
     tlsPin: String,
+    e2eeKey: String,
     deviceName: String,
     pairing: Boolean,
     onUrl: (String) -> Unit,
     onCode: (String) -> Unit,
     onTlsPin: (String) -> Unit,
+    onE2EEKey: (String) -> Unit,
     onClaim: (PairClaimInput) -> Unit,
 ) {
     val pin = tlsPin.takeIf(String::isNotBlank)?.trim()
+    val key = e2eeKey.takeIf(String::isNotBlank)?.trim()
+    val validKey = key == null || runCatching { E2EECrypto.validateKey(key) }.isSuccess
+    val isPairingLink = url.trimStart().startsWith("agy-pair://")
+    val pairingLink = remember(url, isPairingLink) {
+        if (isPairingLink) runCatching { PairQrParser.parse(url) } else null
+    }
     val origin = remember(url, pin) { runCatching { RelayAddresses.origin(url, pin) } }
     val cleanOrigin = origin.getOrNull()?.toString()?.removeSuffix("/")
-    val invalidOrigin = url.isNotBlank() && origin.isFailure
+    val invalidOrigin = if (isPairingLink) pairingLink?.isFailure == true else url.isNotBlank() && origin.isFailure
     OutlinedTextField(
         value = url,
         onValueChange = onUrl,
-        label = { Text("Relay / LAN 地址") },
+        label = { Text("Relay / LAN 地址或配对链接") },
         placeholder = { Text("http://192.168.1.10:8787") },
         supportingText = {
-            val message = origin.exceptionOrNull()?.message?.takeIf { invalidOrigin }
-            Text(message ?: "输入主机显示的地址。公网 Relay 使用 HTTPS。")
+            Text(if (isPairingLink) {
+                if (invalidOrigin) "配对链接无效" else "已读取私密配对链接"
+            } else origin.exceptionOrNull()?.message?.takeIf { invalidOrigin } ?: "输入主机地址，或粘贴 agy-pair 配对链接。")
         },
+        visualTransformation = if (isPairingLink) PasswordVisualTransformation() else VisualTransformation.None,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
         modifier = Modifier.fillMaxWidth(),
         singleLine = true,
         enabled = !pairing,
         isError = invalidOrigin,
     )
-    OutlinedTextField(
-        value = code,
-        onValueChange = { value -> onCode(value.filter { it in '0'..'9' }.take(6)) },
-        label = { Text("六位配对码") },
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Next),
-        modifier = Modifier.fillMaxWidth(),
-        singleLine = true,
-        enabled = !pairing,
-    )
-    OutlinedTextField(
-        value = tlsPin,
-        onValueChange = onTlsPin,
-        label = { Text("TLS 公钥指纹（可选）") },
-        placeholder = { Text("sha256/…") },
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done),
-        modifier = Modifier.fillMaxWidth(),
-        singleLine = true,
-        enabled = !pairing,
-    )
+    if (!isPairingLink) {
+        OutlinedTextField(
+            value = code,
+            onValueChange = { value -> onCode(value.filter { it in '0'..'9' }.take(6)) },
+            label = { Text("六位配对码") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Next),
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            enabled = !pairing,
+        )
+        OutlinedTextField(
+            value = tlsPin,
+            onValueChange = onTlsPin,
+            label = { Text("TLS 公钥指纹（可选）") },
+            placeholder = { Text("sha256/…") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            enabled = !pairing,
+        )
+        OutlinedTextField(
+            value = e2eeKey,
+            onValueChange = onE2EEKey,
+            label = { Text("端到端加密密钥（可选）") },
+            supportingText = { if (!validKey) Text("请输入 43 位 Base64URL 密钥") },
+            isError = !validKey,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            enabled = !pairing,
+        )
+    }
     Button(
-        onClick = { cleanOrigin?.let { onClaim(PairClaimInput(it, pairCode = code, deviceName = deviceName.trim(), tlsPin = pin)) } },
-        enabled = !pairing && cleanOrigin != null && code.length == 6 && deviceName.isNotBlank(),
+        onClick = {
+            if (isPairingLink) {
+                pairingLink?.getOrNull()?.let { onClaim(PairClaimInput(it.relayUrl, deviceName = deviceName.trim(), rawQr = url)) }
+            } else {
+                cleanOrigin?.let { onClaim(PairClaimInput(it, pairCode = code, deviceName = deviceName.trim(), tlsPin = pin, e2eeKey = key)) }
+            }
+        },
+        enabled = !pairing && deviceName.isNotBlank() && if (isPairingLink) pairingLink?.isSuccess == true
+            else cleanOrigin != null && code.length == 6 && validKey,
         modifier = Modifier.fillMaxWidth(),
     ) { Text(if (pairing) "正在配对…" else "配对并切换到主机") }
 }

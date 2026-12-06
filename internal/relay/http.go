@@ -25,6 +25,12 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+func (s *Server) info(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok", "mode": s.config.Mode, "openEnrollment": s.config.OpenEnrollment, "e2eeSupported": true,
+	})
+}
+
 func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) {
 	device, err := s.config.Store.AuthenticateDevice(bearerToken(r))
 	if err != nil {
@@ -194,6 +200,11 @@ func writeHostAuthError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnauthorized, protocol.CodeUnauthorized, "invalid host credential or enrollment key")
 	case errors.Is(err, auth.ErrInvalidInput):
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "invalid host ID or name")
+	case errors.Is(err, errEnrollmentRate):
+		w.Header().Set("Retry-After", "3600")
+		writeError(w, http.StatusTooManyRequests, protocol.CodeRateLimited, err.Error())
+	case errors.Is(err, auth.ErrHostCapacity):
+		writeError(w, http.StatusServiceUnavailable, protocol.CodeBusy, err.Error())
 	default:
 		writeInternalError(w, "authenticate host", err)
 	}

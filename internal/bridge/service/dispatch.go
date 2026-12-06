@@ -13,6 +13,7 @@ import (
 
 	"github.com/androidagy/androidagy/internal/bridge/acp"
 	"github.com/androidagy/androidagy/internal/bridge/desktop"
+	"github.com/androidagy/androidagy/internal/bridge/screen"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
@@ -72,6 +73,25 @@ func (d *daemon) dispatch(ctx context.Context, request protocol.Envelope) (any, 
 			engineStatus(protocol.EngineACP, d.acp.Available()),
 			engineStatus(protocol.EngineDesktop, d.desktop.Health(ctx)),
 		}}, nil
+	case protocol.MethodHostScreenshot:
+		var input protocol.HostScreenshotRequest
+		if err := payload(request, &input); err != nil {
+			return nil, err
+		}
+		capture := d.captureScreenshot
+		if capture == nil {
+			capture = screen.Capture
+		}
+		image, err := capture(input)
+		switch {
+		case errors.Is(err, screen.ErrScreenLocked):
+			return nil, failure(protocol.CodeUnavailable, "PC 当前处于锁屏或熄屏状态，无法截屏")
+		case errors.Is(err, screen.ErrUnsupported):
+			return nil, failure(protocol.CodeUnsupported, "此主机不支持截屏")
+		case errors.Is(err, screen.ErrInvalidDisplay):
+			return nil, failure(protocol.CodeBadRequest, "显示器不可用")
+		}
+		return image, err
 	case protocol.MethodSessionsList:
 		return d.sessions(ctx), nil
 	case protocol.MethodProjectsList:
@@ -363,11 +383,11 @@ func sessionDetail(summary protocol.SessionSummary, history []protocol.TimelineE
 
 func sessionDetailWithPending(summary protocol.SessionSummary, history []protocol.TimelineEvent, hasEarlier bool, baseIndex int, pending []protocol.TimelineEvent) protocol.SessionDetail {
 	const overhead = 4096
-	remaining := protocol.MaxFrameBytes - len(protocol.JSON(summary)) - overhead
+	remaining := protocol.MaxEncryptedPlaintextBytes - len(protocol.JSON(summary)) - overhead
 	if remaining < overhead {
 		summary = protocol.SessionSummary{ID: summary.ID, Engine: summary.Engine, Status: summary.Status,
 			CreatedAt: summary.CreatedAt, UpdatedAt: summary.UpdatedAt}
-		remaining = protocol.MaxFrameBytes - len(protocol.JSON(summary)) - overhead
+		remaining = protocol.MaxEncryptedPlaintextBytes - len(protocol.JSON(summary)) - overhead
 	}
 	var prompts []protocol.TimelineEvent
 	reserve := 0
@@ -435,9 +455,9 @@ func (d *daemon) emit(event protocol.TimelineEvent) {
 				d.publishSummary(d.mergeSession(d.cachedDesktop(event.SessionID), acpStatus))
 			}
 		} else {
-			summary := d.cachedDesktop(event.SessionID)
-			summary.ID, summary.Engine, summary.Status, summary.UpdatedAt = event.SessionID, protocol.EngineDesktop, event.Status, event.Timestamp
-			d.publishDesktopSummary(summary)
+			d.publishDesktopSummary(protocol.SessionSummary{
+				ID: event.SessionID, Engine: protocol.EngineDesktop, Status: event.Status, UpdatedAt: event.Timestamp,
+			})
 		}
 	}
 	if event.Type == protocol.EventDone && event.Usage != nil && event.Engine == protocol.EngineACP {
@@ -459,7 +479,23 @@ func (d *daemon) publishDesktopSummary(update protocol.SessionSummary) {
 	}
 	native := d.cachedDesktop(update.ID)
 	native.ID, native.Engine = update.ID, protocol.EngineDesktop
-	native.Status, native.UpdatedAt = update.Status, update.UpdatedAt
+	native.Status = update.Status
+	if update.UpdatedAt.After(native.UpdatedAt) {
+		native.UpdatedAt = update.UpdatedAt
+	}
+	if update.Mode != "" {
+		// Annotation snapshots include the observed mode and title, unlike
+		// partial run-state and usage updates from the transcript watcher.
+		native.Mode, native.Title, native.Archived = update.Mode, update.Title, update.Archived
+		native.ApprovalPolicy = desktop.ApprovalForMode(native.Mode)
+		if !update.CreatedAt.IsZero() {
+			native.CreatedAt = update.CreatedAt
+		}
+		if update.ProjectID != native.ProjectID || update.ProjectPath != "" {
+			native.ProjectID, native.ProjectName, native.ProjectPath = update.ProjectID, update.ProjectName, update.ProjectPath
+			native.CWD = update.CWD
+		}
+	}
 	if update.Model != "" {
 		native.Model, native.ModelName = update.Model, update.ModelName
 	}
@@ -467,7 +503,7 @@ func (d *daemon) publishDesktopSummary(update protocol.SessionSummary) {
 		native.Usage = update.Usage
 	}
 	d.desktopCatalog.Store(native.ID, native)
-	if native.CreatedAt.IsZero() {
+	if native.CreatedAt.IsZero() && native.Mode == "" {
 		// A monitor-only row is partial. Let the mobile merge retain the title,
 		// project, and archived fields it already has for this session.
 		d.publishSummary(update)
@@ -479,7 +515,7 @@ func (d *daemon) publishDesktopSummary(update protocol.SessionSummary) {
 
 func boundedTimeline(event protocol.TimelineEvent) (protocol.TimelineEvent, json.RawMessage) {
 	encoded := protocol.JSON(event)
-	if len(encoded) < protocol.MaxFrameBytes-4096 {
+	if len(encoded) < protocol.MaxEncryptedPlaintextBytes-4096 {
 		return event, encoded
 	}
 	event = protocol.TimelineEvent{

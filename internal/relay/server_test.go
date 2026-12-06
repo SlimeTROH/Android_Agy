@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,63 @@ const (
 	testHostSecret = "host-secret-with-at-least-32-characters"
 	testHostID     = "pc-test"
 )
+
+func TestOpenEnrollmentLimitsAndHostOwnership(t *testing.T) {
+	store, err := auth.Open(filepath.Join(t.TempDir(), "auth.json"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := New(Config{Store: store, PublicURL: "https://relay.example", OpenEnrollment: true, MaxHosts: 11})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	pair := func(ip, id, secret string, expected int) protocol.PairCreateResponse {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/pair/create",
+			bytes.NewReader(protocol.JSON(protocol.PairCreateRequest{HostID: id})))
+		r.RemoteAddr = ip + ":44001"
+		r.Header.Set("Authorization", "Bearer "+secret)
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, r)
+		if w.Code != expected {
+			t.Fatalf("pair/create for %s returned %d, expected %d", id, w.Code, expected)
+		}
+		var response protocol.PairCreateResponse
+		if expected == http.StatusOK && (json.Unmarshal(w.Body.Bytes(), &response) != nil || response.QR.E2EEKey != "") {
+			t.Fatal("Relay pairing response is invalid")
+		}
+		return response
+	}
+	info := httptest.NewRecorder()
+	server.ServeHTTP(info, httptest.NewRequest(http.MethodGet, "/api/v1/relay/info", nil))
+	var status map[string]any
+	if info.Code != http.StatusOK || json.Unmarshal(info.Body.Bytes(), &status) != nil ||
+		status["openEnrollment"] != true || status["e2eeSupported"] != true {
+		t.Fatalf("wrong relay info: %d %v", info.Code, status)
+	}
+	for i := 0; i < 10; i++ {
+		pair("192.0.2.1", fmt.Sprintf("pc-%d", i), testHostSecret, http.StatusOK)
+	}
+	pair("192.0.2.1", "pc-10", testHostSecret, http.StatusTooManyRequests)
+	pair("192.0.2.1", "pc-0", testHostSecret, http.StatusOK)
+	pair("192.0.2.1", "pc-0", strings.Repeat("x", 32), http.StatusUnauthorized)
+	pair("192.0.2.2", "pc-10", strings.Repeat("t", 32), http.StatusOK)
+	pair("192.0.2.2", "pc-11", testHostSecret, http.StatusServiceUnavailable)
+	fixture := pair("192.0.2.2", "pc-10", strings.Repeat("t", 32), http.StatusOK)
+	_, token, err := store.ClaimPairing("", fixture.PairToken, "Opaque client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upload := httptest.NewRequest(http.MethodPost, "/api/v1/attachments", strings.NewReader("plaintext fixture"))
+	upload.Header.Set("Authorization", "Bearer "+token)
+	upload.Header.Set("X-AGY-Filename", "private.txt")
+	rejected := httptest.NewRecorder()
+	server.ServeHTTP(rejected, upload)
+	if rejected.Code != http.StatusForbidden {
+		t.Fatalf("public Relay accepted a plaintext attachment: %d", rejected.Code)
+	}
+}
 
 func startTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -209,6 +267,21 @@ func TestRelayRoutingReplayAndRevocation(t *testing.T) {
 		if err := json.Unmarshal(got.Data, &data); err != nil || got.ID != command.ID || got.Type != protocol.TypeResponse || data["client"] != i+1 {
 			t.Fatalf("client %d got wrong response: %+v (%v)", i+1, got, err)
 		}
+	}
+
+	screenshot := request("screenshot", protocol.MethodHostScreenshot)
+	screenshot.Data = protocol.JSON(protocol.HostScreenshotRequest{Display: 1})
+	writeFrame(t, clientA, screenshot)
+	capture := readFrame(t, host)
+	if capture.Method != screenshot.Method || capture.SessionID != "" || string(capture.Data) != string(screenshot.Data) {
+		t.Fatalf("screenshot request was not forwarded: %+v", capture)
+	}
+	writeFrame(t, host, capture.Reply(protocol.HostScreenshotResponse{MimeType: "image/jpeg", DataBase64: "AQID"}))
+	reply := readFrame(t, clientA)
+	var image protocol.HostScreenshotResponse
+	if err := json.Unmarshal(reply.Data, &image); err != nil || reply.ID != screenshot.ID || reply.Method != screenshot.Method ||
+		image.MimeType != "image/jpeg" || image.DataBase64 != "AQID" {
+		t.Fatalf("screenshot response was not forwarded: %+v (%v)", reply, err)
 	}
 
 	event := protocol.Envelope{

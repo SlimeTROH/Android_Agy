@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/androidagy/androidagy/internal/bridge/service"
+	"github.com/androidagy/androidagy/pkg/e2ee"
 	"github.com/androidagy/androidagy/pkg/protocol"
 	"github.com/gorilla/websocket"
 )
@@ -289,10 +290,17 @@ pinRejected:
 	if err := ws.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	request := protocol.Envelope{
-		Version: protocol.Version, Type: protocol.TypeRequest, ID: "native-tls-status",
-		Method: protocol.MethodHostStatus, HostID: paired.HostID,
+	key, err := e2ee.ParseKey(pairing.QR.E2EEKey)
+	if err != nil {
+		t.Fatal(err)
 	}
+	const requestID = "native-tls-status"
+	request, err := e2ee.SealFrame(key, paired.HostID, protocol.TypeRequest,
+		protocol.EncryptedInner{Method: protocol.MethodHostStatus, Dir: e2ee.ClientToHost, ReqID: requestID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.ID = requestID
 	if err := ws.WriteJSON(request); err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +310,8 @@ pinRejected:
 			t.Fatal(err)
 		}
 		if frame.ID == request.ID {
-			if frame.Type != protocol.TypeResponse || frame.Error != nil {
+			inner, err := e2ee.OpenFrame(key, frame, requestID)
+			if frame.Type != protocol.TypeResponse || err != nil || inner.Error != nil || inner.Method != protocol.MethodHostStatus {
 				t.Fatalf("unexpected response %s: %v", frame.Type, frame.Error)
 			}
 			break

@@ -18,11 +18,13 @@ import (
 )
 
 const (
-	attachmentTTL     = 5 * time.Minute
-	hostAttachmentTTL = 10 * time.Minute
-	attachmentQuota   = 128 << 20
-	attachmentSlots   = 256
-	multipartOverhead = 64 << 10
+	attachmentTTL       = 5 * time.Minute
+	hostAttachmentTTL   = 10 * time.Minute
+	attachmentQuota     = 128 << 20
+	attachmentSlots     = 256
+	hostAttachmentQuota = 32 << 20
+	hostAttachmentSlots = 16
+	multipartOverhead   = 64 << 10
 )
 
 type attachmentOrigin uint8
@@ -54,25 +56,38 @@ type attachmentStore struct {
 	used    int64
 	uploads int
 	stopped bool
+	hosts   map[string]attachmentUsage
 }
 
-func (a *attachmentStore) reserve(size int64) bool {
+type attachmentUsage struct {
+	bytes int64
+	slots int
+}
+
+func (a *attachmentStore) reserve(hostID string, size int64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.stopped || len(a.files)+a.uploads >= attachmentSlots || a.used+size > attachmentQuota {
+	host := a.hosts[hostID]
+	if a.stopped || len(a.files)+a.uploads >= attachmentSlots || a.used+size > attachmentQuota ||
+		host.slots >= hostAttachmentSlots || host.bytes+size > hostAttachmentQuota {
 		return false
 	}
+	if a.hosts == nil {
+		a.hosts = make(map[string]attachmentUsage)
+	}
+	a.hosts[hostID] = attachmentUsage{host.bytes + size, host.slots + 1}
 	a.uploads++
 	a.used += size
 	return true
 }
 
-func (a *attachmentStore) release(size int64, file *stagedAttachment) bool {
+func (a *attachmentStore) release(hostID string, size int64, file *stagedAttachment) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.uploads--
 	a.used -= size
 	if file == nil || a.stopped {
+		a.dropUsage(hostID, size)
 		return false
 	}
 	if a.files == nil {
@@ -80,7 +95,21 @@ func (a *attachmentStore) release(size int64, file *stagedAttachment) bool {
 	}
 	a.files[file.ref.ID] = file
 	a.used += file.ref.Size
+	host := a.hosts[hostID]
+	host.bytes += file.ref.Size - size
+	a.hosts[hostID] = host
 	return true
+}
+
+func (a *attachmentStore) dropUsage(hostID string, size int64) {
+	host := a.hosts[hostID]
+	host.bytes -= size
+	host.slots--
+	if host.slots == 0 {
+		delete(a.hosts, hostID)
+	} else {
+		a.hosts[hostID] = host
+	}
 }
 
 func (a *attachmentStore) checkout(id, hostID string, origin attachmentOrigin, now time.Time) (*stagedAttachment, error) {
@@ -112,6 +141,7 @@ func (a *attachmentStore) complete(file *stagedAttachment, sent bool) {
 func (a *attachmentStore) remove(file *stagedAttachment) {
 	delete(a.files, file.ref.ID)
 	a.used -= file.ref.Size
+	a.dropUsage(file.hostID, file.ref.Size)
 }
 
 func (a *attachmentStore) expire(now time.Time) {
@@ -152,8 +182,17 @@ func (s *Server) uploadHostAttachment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) stageAttachment(w http.ResponseWriter, r *http.Request, hostID string, origin attachmentOrigin, ttl time.Duration) {
-	limit := int64(protocol.MaxAttachmentBytes)
+	partLimit := int64(protocol.MaxAttachmentBytes)
 	contentType := r.Header.Get("Content-Type")
+	encrypted := contentType == protocol.EncryptedAttachmentMIME && r.Header.Get("X-AGY-Filename") == protocol.EncryptedAttachmentName
+	if s.config.OpenEnrollment && !encrypted {
+		writeError(w, http.StatusForbidden, protocol.CodeForbidden, "end-to-end encryption is required")
+		return
+	}
+	if encrypted {
+		partLimit = protocol.MaxEncryptedAttachmentBytes
+	}
+	limit := partLimit
 	var boundary string
 	if contentType != "" {
 		mediaType, params, err := mime.ParseMediaType(contentType)
@@ -174,18 +213,18 @@ func (s *Server) stageAttachment(w http.ResponseWriter, r *http.Request, hostID 
 		writeError(w, http.StatusRequestEntityTooLarge, protocol.CodePayloadTooLarge, errUploadSize.Error())
 		return
 	}
-	reserve := int64(protocol.MaxAttachmentBytes)
+	reserve := partLimit
 	if r.ContentLength >= 0 {
 		reserve = min(reserve, r.ContentLength)
 	}
-	if !s.attachments.reserve(reserve) {
+	if !s.attachments.reserve(hostID, reserve) {
 		writeError(w, http.StatusServiceUnavailable, protocol.CodeBusy, "relay attachment storage is full, retry shortly")
 		return
 	}
 	reserved := true
 	defer func() {
 		if reserved {
-			s.attachments.release(reserve, nil)
+			s.attachments.release(hostID, reserve, nil)
 		}
 	}()
 	controller := http.NewResponseController(w)
@@ -194,7 +233,7 @@ func (s *Server) stageAttachment(w http.ResponseWriter, r *http.Request, hostID 
 	_ = controller.SetWriteDeadline(deadline)
 	body := http.MaxBytesReader(w, r.Body, limit)
 	defer body.Close()
-	name, mediaType, data, err := readAttachmentUpload(r, body, boundary)
+	name, mediaType, data, err := readAttachmentUpload(r, body, boundary, partLimit)
 	if err != nil {
 		var maxSize *http.MaxBytesError
 		if errors.Is(err, errUploadSize) || errors.As(err, &maxSize) {
@@ -213,7 +252,13 @@ func (s *Server) stageAttachment(w http.ResponseWriter, r *http.Request, hostID 
 		writeInternalError(w, "generate attachment ID", err)
 		return
 	}
-	if mediaType == "" || mediaType == "application/octet-stream" {
+	if encrypted {
+		if len(data) < 33 || !bytes.HasPrefix(data, []byte("AGYE\x01")) {
+			writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "invalid encrypted attachment")
+			return
+		}
+		mediaType = protocol.EncryptedAttachmentMIME
+	} else if mediaType == "" || mediaType == "application/octet-stream" {
 		mediaType = strings.SplitN(http.DetectContentType(data), ";", 2)[0]
 	}
 	kind := protocol.AttachmentFile
@@ -223,14 +268,14 @@ func (s *Server) stageAttachment(w http.ResponseWriter, r *http.Request, hostID 
 	ref := protocol.AttachmentRef{ID: id, Name: attachment.Filename(name), MimeType: mediaType, Kind: kind, Size: int64(len(data))}
 	file := &stagedAttachment{ref: ref, hostID: hostID, origin: origin, data: data, expiresAt: time.Now().Add(ttl)}
 	reserved = false
-	if !s.attachments.release(reserve, file) {
+	if !s.attachments.release(hostID, reserve, file) {
 		writeError(w, http.StatusServiceUnavailable, protocol.CodeUnavailable, "relay is shutting down")
 		return
 	}
 	writeJSON(w, http.StatusOK, ref)
 }
 
-func readAttachmentUpload(r *http.Request, body io.Reader, boundary string) (name, mediaType string, data []byte, err error) {
+func readAttachmentUpload(r *http.Request, body io.Reader, boundary string, limit int64) (name, mediaType string, data []byte, err error) {
 	if boundary == "" {
 		name = r.Header.Get("X-AGY-Filename")
 		if strings.TrimSpace(name) == "" {
@@ -240,7 +285,7 @@ func readAttachmentUpload(r *http.Request, body io.Reader, boundary string) (nam
 		if mediaType == "" {
 			mediaType = r.Header.Get("Content-Type")
 		}
-		data, err = readAttachmentPart(body)
+		data, err = readAttachmentPart(body, limit)
 	} else {
 		reader := multipart.NewReader(body, boundary)
 		for {
@@ -261,7 +306,7 @@ func readAttachmentUpload(r *http.Request, body io.Reader, boundary string) (nam
 				return "", "", nil, errUploadBad
 			}
 			name, mediaType = part.FileName(), part.Header.Get("Content-Type")
-			data, err = readAttachmentPart(part)
+			data, err = readAttachmentPart(part, limit)
 			if err != nil {
 				return "", "", nil, err
 			}
@@ -282,9 +327,9 @@ func readAttachmentUpload(r *http.Request, body io.Reader, boundary string) (nam
 	return name, mediaType, data, nil
 }
 
-func readAttachmentPart(reader io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, protocol.MaxAttachmentBytes+1))
-	if len(data) > protocol.MaxAttachmentBytes {
+func readAttachmentPart(reader io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if int64(len(data)) > limit {
 		return nil, errUploadSize
 	}
 	return data, err

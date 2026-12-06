@@ -1,6 +1,7 @@
 package com.androidagy.app.data
 
 import com.androidagy.app.data.network.RelayApiClient
+import com.androidagy.app.data.network.E2EECrypto
 import com.androidagy.app.data.network.RelaySocketManager
 import com.androidagy.app.data.network.SocketState
 import com.androidagy.app.data.network.SocketUpdate
@@ -15,8 +16,7 @@ import com.androidagy.app.data.protocol.FilesListResponse
 import com.androidagy.app.data.protocol.HostStatus
 import com.androidagy.app.data.protocol.ModelList
 import com.androidagy.app.data.protocol.PairClaimRequest
-import com.androidagy.app.data.protocol.PairCreateRequest
-import com.androidagy.app.data.protocol.PairCreateResponse
+import com.androidagy.app.data.protocol.PairQrPayload
 import com.androidagy.app.data.protocol.ProjectList
 import com.androidagy.app.data.protocol.ProtocolJson
 import com.androidagy.app.data.protocol.SessionCreate
@@ -43,17 +43,13 @@ import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -108,22 +104,20 @@ class RelayLiveTest {
                 }
             }
             assertEquals("ok", api.health(origin).status)
-            val identity = ProtocolJson.decodeFromString<Identity>(File(state, "host.json").readText())
-            val request = Request.Builder().url("$origin/api/v1/pair/create")
-                .header("Authorization", "Bearer ${identity.secret}")
-                .header("X-AGY-Host-ID", identity.id)
-                .post(ProtocolJson.encodeToString(PairCreateRequest(identity.id)).toRequestBody("application/json".toMediaType()))
-                .build()
-            val pair = withContext(Dispatchers.IO) {
+            val request = Request.Builder().url("http://127.0.0.1:$pairPort/api/status").build()
+            val qr = withContext(Dispatchers.IO) {
                 transport.newCall(request).execute().use {
                     assertEquals(200, it.code)
-                    ProtocolJson.decodeFromString<PairCreateResponse>(requireNotNull(it.body).string())
+                    val status = ProtocolJson.parseToJsonElement(requireNotNull(it.body).string()).jsonObject
+                    ProtocolJson.decodeFromJsonElement<PairQrPayload>(status.getValue("qrPayload"))
                 }
             }
-            val claim = api.claim(origin, PairClaimRequest(pairToken = pair.pairToken, deviceName = "Android integration JVM"))
-            assertEquals(identity.id, claim.hostId)
+            val key = requireNotNull(qr.e2eeKey) { "Bridge pairing QR did not contain the E2EE key" }
+            val claim = api.claim(qr.relayUrl, PairClaimRequest(pairToken = qr.pairToken, deviceName = "Android integration JVM"))
+            assertEquals(qr.hostId, claim.hostId)
+            val crypto = E2EECrypto(key, claim.hostId)
             assertTrue(api.hosts(origin, claim.deviceToken).single().online)
-            RelaySocketManager(claim.hostId, claim.wsUrl, claim.deviceToken, this, transport).use { manager ->
+            RelaySocketManager(claim.hostId, claim.wsUrl, claim.deviceToken, this, transport, e2eeKey = key).use { manager ->
                 manager.setEnabled(true)
                 withTimeout(15_000L) { manager.status.first { it.state == SocketState.CONNECTED } }
                 val host = manager.request<HostStatus>(Wire.HOST_STATUS)
@@ -156,11 +150,12 @@ class RelayLiveTest {
                 assertTrue("Bridge discovered the session workspace skill", commands.any {
                     it.name == "/android-jvm-fixture" && it.category == "skill"
                 })
-                val downloadedBytes = verifyFileDownload(manager, api, session.id, isolatedWorkspace, run, origin, claim.deviceToken)
+                val downloadedBytes = verifyFileDownload(manager, api, session.id, isolatedWorkspace, run, origin, claim.deviceToken, crypto)
                 val payload = "AndroidAgy JVM fixture\r\n排查日志\r\n".toByteArray()
                 val sent = AtomicLong()
                 val uploaded = api.uploadAttachment(origin, claim.deviceToken,
                     UploadSource("安卓日志.txt", "text/plain", payload.size.toLong()) { payload.inputStream() },
+                    crypto = crypto,
                 ) { bytes, _ -> sent.set(bytes) }
                 assertEquals(payload.size.toLong(), uploaded.size)
                 assertEquals(payload.size.toLong(), sent.get())
@@ -186,7 +181,7 @@ class RelayLiveTest {
                 val history = manager.request<SessionDetail>(Wire.SESSIONS_GET, session.id).history
                 assertTrue("User attachment must survive session history", history.any { attachment in it.attachments })
                 manager.requestData(Wire.SESSIONS_CANCEL, session.id)
-                println("Live bridge: pair/create=200, pair/claim=200, host.status=online/direct, " +
+                println("Live E2EE bridge: QR pairing successful, host.status=online/direct, " +
                     "models.list=${models.size}, sessions.list=${sessions.size} (Desktop=$desktopCount), " +
                     "projects.list=${projects.size}, sessions.update=${config.model}/${config.effort}, " +
                     "commands.list=${commands.size}, files.download=$downloadedBytes bytes across two reads, " +
@@ -210,6 +205,7 @@ class RelayLiveTest {
         run: File,
         origin: String,
         token: String,
+        crypto: E2EECrypto,
     ): Int {
         val folder = File(workspace, "reports").apply { check(mkdir()) }
         val name = "工作区报告.txt"
@@ -229,7 +225,7 @@ class RelayLiveTest {
         for (read in 1..2) {
             val destination = File(run, "download-$read.txt")
             val progress = AtomicLong()
-            api.downloadClientAttachment(origin, token, staged.id, destination) { received, _ -> progress.set(received) }
+            api.downloadClientAttachment(origin, token, staged.id, destination, crypto, staged) { received, _ -> progress.set(received) }
             assertArrayEquals(content, destination.readBytes())
             assertEquals(content.size.toLong(), progress.get())
         }
@@ -267,6 +263,4 @@ class RelayLiveTest {
 
     private fun freePort(): Int = ServerSocket(0).use { it.localPort }
 
-    @Serializable
-    private class Identity(val id: String, val secret: String)
 }

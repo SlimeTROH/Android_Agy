@@ -11,12 +11,33 @@ import com.androidagy.app.data.protocol.Wire
 import com.androidagy.app.data.repository.SessionState
 import com.androidagy.app.data.repository.applyTimelineEvent
 import com.androidagy.app.data.repository.preferLatest
+import com.androidagy.app.data.repository.withSummary
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SessionUpdatesTest {
+    @Test
+    fun desktopStatusUpdatesModeAndApprovalWhileTheSessionIsRunning() {
+        val initial = SessionSummary("s", Wire.DESKTOP, Wire.RUNNING, model = "model", mode = "default",
+            approvalPolicy = "ask", updatedAt = at(1))
+        val changed = SessionSummary("s", Wire.DESKTOP, Wire.RUNNING, mode = "auto",
+            approvalPolicy = "auto", updatedAt = at(2))
+        val state = SessionState(initial).withSummary(preferLatest(initial, changed, partial = true))
+        assertEquals("auto", state.summary?.mode)
+        assertEquals("auto", state.summary?.approvalPolicy)
+        assertEquals(Wire.RUNNING, state.summary?.status)
+        assertEquals("model", state.summary?.model)
+        assertEquals(state.summary, preferLatest(state.summary, initial))
+
+        val finished = SessionSummary("s", Wire.DESKTOP, Wire.IDLE, updatedAt = at(3))
+        val latest = preferLatest(state.summary, finished, partial = true)
+        assertEquals(Wire.IDLE, latest.status)
+        assertEquals("auto", latest.mode)
+        assertEquals("auto", latest.approvalPolicy)
+    }
+
     @Test
     fun acknowledgedModelAndEffortWinOverStaleReloadAndSurvivePartialStatus() {
         val models = listOf(ModelInfo("gemini-4-neon-high", "Neon High", Wire.ACP), ModelInfo("gemini-4-carbon-low", "Carbon Low", Wire.ACP))

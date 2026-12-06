@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,12 +16,14 @@ import (
 	"time"
 
 	"github.com/androidagy/androidagy/internal/attachment"
+	"github.com/androidagy/androidagy/pkg/e2ee"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
 type attachmentDownloader struct {
 	origin      string
 	host        identity
+	key         []byte
 	stateDir    string
 	desktopHome string
 	client      *http.Client
@@ -73,7 +76,7 @@ func (d *attachmentDownloader) save(ctx context.Context, summary protocol.Sessio
 	defer directory.Close()
 	saved := make([]protocol.AttachmentRef, 0, len(refs))
 	for _, ref := range refs {
-		result, err := d.download(ctx, directory, ref.ID)
+		result, err := d.download(ctx, directory, ref)
 		if err != nil {
 			for _, old := range saved {
 				if cleanupErr := directory.Remove(filepath.Base(old.LocalPath)); cleanupErr != nil {
@@ -186,9 +189,9 @@ func checkUploadDirectoryWritable(directory *os.Root) error {
 	return errors.Join(file.Close(), directory.Remove(name))
 }
 
-func (d *attachmentDownloader) download(ctx context.Context, directory *os.Root, id string) (protocol.AttachmentRef, error) {
+func (d *attachmentDownloader) download(ctx context.Context, directory *os.Root, metadata protocol.AttachmentRef) (protocol.AttachmentRef, error) {
 	var ref protocol.AttachmentRef
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, d.origin+"/api/v1/attachments/"+id, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, d.origin+"/api/v1/attachments/"+metadata.ID, nil)
 	if err != nil {
 		return ref, err
 	}
@@ -208,6 +211,9 @@ func (d *attachmentDownloader) download(ctx context.Context, directory *os.Root,
 		return ref, failure(protocol.CodeConflict, "attachment is already being downloaded")
 	default:
 		return ref, failure(protocol.CodeUnavailable, fmt.Sprintf("relay returned HTTP %d for the attachment", response.StatusCode))
+	}
+	if len(d.key) != 0 {
+		return d.saveEncryptedAttachment(directory, metadata, response.Body)
 	}
 	if response.ContentLength < 0 {
 		return ref, failure(protocol.CodeUnavailable, "relay did not provide the attachment size")
@@ -233,9 +239,42 @@ func (d *attachmentDownloader) download(ctx context.Context, directory *os.Root,
 		return ref, fmt.Errorf("save attachment %q: %w", name, err)
 	}
 	return protocol.AttachmentRef{
-		ID: id, Name: name, MimeType: mediaType, Kind: kind, Size: response.ContentLength,
+		ID: metadata.ID, Name: name, MimeType: mediaType, Kind: kind, Size: response.ContentLength,
 		LocalPath: filepath.Join(directory.Name(), filename),
 	}, nil
+}
+
+func (d *attachmentDownloader) saveEncryptedAttachment(directory *os.Root, ref protocol.AttachmentRef, body io.Reader) (protocol.AttachmentRef, error) {
+	if ref.Name == "" || ref.Size < 0 || ref.Size > protocol.MaxAttachmentBytes || ref.CiphertextSHA256 == "" {
+		return protocol.AttachmentRef{}, failure(protocol.CodeBadRequest, "invalid encrypted attachment reference")
+	}
+	data, err := io.ReadAll(io.LimitReader(body, protocol.MaxEncryptedAttachmentBytes+1))
+	if err != nil {
+		return protocol.AttachmentRef{}, err
+	}
+	if len(data) > protocol.MaxEncryptedAttachmentBytes || e2ee.BlobDigest(data) != ref.CiphertextSHA256 {
+		return protocol.AttachmentRef{}, failure(protocol.CodeForbidden, "encrypted attachment did not match its reference")
+	}
+	plain, err := e2ee.OpenBlob(d.key, d.host.ID, e2ee.ClientToHost, data)
+	if err != nil || int64(len(plain)) != ref.Size {
+		return protocol.AttachmentRef{}, failure(protocol.CodeForbidden, "encrypted attachment authentication failed")
+	}
+	ref.Name = attachment.Filename(ref.Name)
+	ref.MimeType, _, err = mime.ParseMediaType(ref.MimeType)
+	if err != nil {
+		return protocol.AttachmentRef{}, failure(protocol.CodeBadRequest, "invalid encrypted attachment media type")
+	}
+	ref.Kind = protocol.AttachmentFile
+	if strings.HasPrefix(ref.MimeType, "image/") {
+		ref.Kind = protocol.AttachmentImage
+	}
+	filename, err := writeAttachment(directory, ref.Name, bytes.NewReader(plain), ref.Size)
+	if err != nil {
+		return protocol.AttachmentRef{}, err
+	}
+	ref.LocalPath = filepath.Join(directory.Name(), filename)
+	ref.DownloadURL, ref.CiphertextSHA256 = "", ""
+	return ref, nil
 }
 
 func writeAttachment(directory *os.Root, name string, body io.Reader, size int64) (string, error) {

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/androidagy/androidagy/pkg/e2ee"
 	"github.com/androidagy/androidagy/pkg/protocol"
 	"github.com/skip2/go-qrcode"
 )
@@ -45,18 +46,21 @@ type rotationResult struct {
 }
 
 type localPairStatus struct {
-	HostID        string              `json:"hostId"`
-	HostName      string              `json:"hostName"`
-	Mode          string              `json:"mode"`
-	RelayWS       string              `json:"relayWs"`
-	PublicURL     string              `json:"publicUrl"`
-	Connected     bool                `json:"connected"`
-	TLSPinned     bool                `json:"tlsPinned"`
-	TLSPin        string              `json:"tlsPin"`
-	PairCode      string              `json:"pairCode"`
-	PairExpiresAt *time.Time          `json:"pairExpiresAt"`
-	QRPayload     *protocol.PairingQR `json:"qrPayload"`
-	QRSVGDataURL  string              `json:"qrSvgDataUrl"`
+	HostID          string              `json:"hostId"`
+	HostName        string              `json:"hostName"`
+	Mode            string              `json:"mode"`
+	RelayWS         string              `json:"relayWs"`
+	PublicURL       string              `json:"publicUrl"`
+	Connected       bool                `json:"connected"`
+	TLSPinned       bool                `json:"tlsPinned"`
+	TLSPin          string              `json:"tlsPin"`
+	PairCode        string              `json:"pairCode"`
+	PairExpiresAt   *time.Time          `json:"pairExpiresAt"`
+	QRPayload       *protocol.PairingQR `json:"qrPayload"`
+	QRSVGDataURL    string              `json:"qrSvgDataUrl"`
+	E2EEEnabled     bool                `json:"e2eeEnabled"`
+	E2EEFingerprint string              `json:"e2eeFingerprint,omitempty"`
+	RelayLink       string              `json:"relayLink"`
 }
 
 func newPairing(host *remoteHost, mode, publicURL, tlsPin string, transport http.RoundTripper) *pairing {
@@ -125,7 +129,10 @@ func (p *pairing) rotate(ctx context.Context) (time.Time, error) {
 
 func (p *pairing) create(ctx context.Context) (protocol.PairCreateResponse, error) {
 	var result protocol.PairCreateResponse
-	input := protocol.PairCreateRequest{HostID: p.host.id.ID, HostName: p.host.name}
+	input := protocol.PairCreateRequest{HostID: p.host.id.ID}
+	if len(p.host.key) == 0 {
+		input.HostName = p.host.name
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, p.host.restURL+"/api/v1/pair/create", bytes.NewReader(protocol.JSON(input)))
 	if err != nil {
 		return result, err
@@ -148,10 +155,9 @@ func (p *pairing) create(ctx context.Context) (protocol.PairCreateResponse, erro
 		return result, errors.New("relay returned invalid pairing details")
 	}
 	result.QR.TLSPin = p.tlsPin
-	if p.tlsPin != "" {
-		// Share the origin validated by the configured TLS pin.
-		result.QR.RelayURL = p.publicURL
-	}
+	result.QR.E2EEKey = p.host.id.E2EEKey
+	result.QR.HostName = p.host.name
+	result.QR.RelayURL = p.publicURL
 	return result, nil
 }
 
@@ -163,6 +169,11 @@ func (p *pairing) status() localPairStatus {
 		HostID: p.host.id.ID, HostName: p.host.name, Mode: p.mode,
 		RelayWS: p.host.socketURL, PublicURL: p.publicURL, Connected: p.host.online.Load(),
 		TLSPinned: p.tlsPin != "", TLSPin: p.tlsPin,
+		E2EEEnabled: len(p.host.key) != 0,
+		RelayLink:   (protocol.RelayLink{PublicURL: p.publicURL, TLSPin: p.tlsPin}).String(),
+	}
+	if status.E2EEEnabled {
+		status.E2EEFingerprint = e2ee.KeyFingerprint(p.host.key)
 	}
 	if current.QR.RelayURL != "" {
 		status.PublicURL = current.QR.RelayURL
@@ -237,7 +248,7 @@ func (p *pairing) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
-	if strings.HasPrefix(request.URL.Path, "/api/") && !isPairAPIOrigin(request) {
+	if (strings.HasPrefix(request.URL.Path, "/api/") || request.URL.Path == "/pair/status") && !isPairAPIOrigin(request) {
 		writePairJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin pairing API request"})
 		return
 	}
@@ -254,14 +265,20 @@ func (p *pairing) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		current, svg := p.current, p.svg
 		p.mu.RUnlock()
 		status := struct {
-			Online    bool      `json:"online"`
-			PairCode  string    `json:"pairCode,omitempty"`
-			RelayURL  string    `json:"relayUrl,omitempty"`
-			ExpiresAt time.Time `json:"expiresAt,omitzero"`
-			SVG       string    `json:"svg,omitempty"`
+			Online          bool      `json:"online"`
+			PairCode        string    `json:"pairCode,omitempty"`
+			RelayURL        string    `json:"relayUrl,omitempty"`
+			ExpiresAt       time.Time `json:"expiresAt,omitzero"`
+			SVG             string    `json:"svg,omitempty"`
+			PairingURI      string    `json:"pairingUri,omitempty"`
+			E2EEFingerprint string    `json:"e2eeFingerprint,omitempty"`
 		}{Online: p.host.online.Load()}
+		if len(p.host.key) != 0 {
+			status.E2EEFingerprint = e2ee.KeyFingerprint(p.host.key)
+		}
 		if current.ExpiresAt.After(time.Now()) {
 			status.PairCode, status.RelayURL, status.ExpiresAt, status.SVG = current.PairCode, current.QR.RelayURL, current.ExpiresAt, svg
+			status.PairingURI = current.QR.URI()
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(status)

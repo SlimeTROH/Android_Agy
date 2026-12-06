@@ -76,6 +76,7 @@ internal fun modeLabel(mode: String): String = when (mode) {
 internal fun SessionControlsSheet(
     session: SessionSummary,
     canConfigure: Boolean,
+    canChangeMode: Boolean,
     busy: Boolean,
     onOpenModelPicker: () -> Unit,
     onSelectEffort: (String) -> Unit,
@@ -102,7 +103,7 @@ internal fun SessionControlsSheet(
                 if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
             }
             if (!canConfigure && session.status == Wire.RUNNING) {
-                Text("任务运行中，等待本轮结束后可切换模型与参数。", style = MaterialTheme.typography.bodySmall, color = colors.tertiary)
+                Text("本轮结束后可切换模型与思考强度。", style = MaterialTheme.typography.bodySmall, color = colors.tertiary)
             }
 
             // Model row
@@ -154,7 +155,7 @@ internal fun SessionControlsSheet(
                             val selected = mode == session.mode
                             FilterChip(
                                 selected = selected,
-                                enabled = canConfigure && !busy,
+                                enabled = canChangeMode && !busy,
                                 onClick = { if (!selected) onSelectMode(mode) },
                                 label = { Text(modeLabel(mode)) },
                             )

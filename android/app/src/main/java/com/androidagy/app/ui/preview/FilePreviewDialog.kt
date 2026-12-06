@@ -226,7 +226,7 @@ private fun decodeImage(file: File): Bitmap? {
 }
 
 @Composable
-private fun ZoomableImage(bitmap: Bitmap, name: String) {
+internal fun ZoomableImage(bitmap: Bitmap, name: String) {
     var scale by remember(bitmap) { mutableFloatStateOf(1f) }
     var offset by remember(bitmap) { mutableStateOf(Offset.Zero) }
 

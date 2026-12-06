@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -57,6 +58,12 @@ import org.commonmark.parser.Parser
 
 private val markdownParser = Parser.builder().build()
 
+internal fun inlineCodeStyle(colors: ColorScheme): SpanStyle = SpanStyle(
+    fontFamily = FontFamily.Monospace,
+    color = colors.onSecondaryContainer,
+    background = colors.secondary.copy(alpha = 0.16f),
+)
+
 @Composable
 internal fun Markdown(content: String) {
     val parsed = remember(content) { markdownParser.parse(content) }
@@ -71,11 +78,7 @@ internal fun Markdown(content: String) {
 private fun MarkdownBlock(node: Node) {
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
-    val codeStyle = SpanStyle(
-        fontFamily = FontFamily.Monospace,
-        color = colors.onSecondaryContainer,
-        background = colors.secondaryContainer,
-    )
+    val codeStyle = inlineCodeStyle(colors)
     when (node) {
         is Heading -> Text(
             node.inlineText(codeStyle),

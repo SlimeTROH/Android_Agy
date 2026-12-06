@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/androidagy/androidagy/internal/bridge/engineprompt"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
@@ -45,11 +47,13 @@ type desktopQuestion struct {
 }
 
 type desktopInteractionStep struct {
+	Type         string                  `json:"type"`
 	Status       string                  `json:"status"`
 	TrajectoryID string                  `json:"trajectoryId"`
 	StepIndex    *int64                  `json:"stepIndex"`
 	ToolCall     *desktopInteractionTool `json:"toolCall"`
 	RunCommand   desktopCommand          `json:"runCommand"`
+	UserInput    *desktopUserInput       `json:"userInput"`
 	Metadata     struct {
 		CreatedAt                time.Time               `json:"createdAt"`
 		ToolCall                 *desktopInteractionTool `json:"toolCall"`
@@ -76,12 +80,63 @@ type desktopInteractionStep struct {
 	position int64
 }
 
+type desktopUserInput struct {
+	Query string `json:"query"`
+	Items []struct {
+		Text string `json:"text"`
+	} `json:"items"`
+	Media []struct {
+		MimeType    string `json:"mimeType"`
+		URI         string `json:"uri"`
+		DisplayName string `json:"displayName"`
+	} `json:"media"`
+}
+
+func (s desktopInteractionStep) queuedInput() bool {
+	if s.Type != "CORTEX_STEP_TYPE_USER_INPUT" || s.UserInput == nil {
+		return false
+	}
+	switch s.Status {
+	case "CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_CLEARED",
+		"CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_ERROR",
+		"CORTEX_STEP_STATUS_HALTED", "CORTEX_STEP_STATUS_INTERRUPTED", "CORTEX_STEP_STATUS_INVALID":
+		return false
+	default:
+		return true
+	}
+}
+
+func (s desktopInteractionStep) queuedMessage(id string) protocol.TimelineEvent {
+	index := s.StepIndex
+	if index == nil {
+		index = &s.position
+	}
+	var text strings.Builder
+	for _, item := range s.UserInput.Items {
+		text.WriteString(item.Text)
+	}
+	event := engineprompt.RestoreAttachments(protocol.TimelineEvent{
+		Type: protocol.EventUserMessage, Engine: protocol.EngineDesktop, SessionID: id, Status: "queued",
+		Timestamp: s.Metadata.CreatedAt, StepIndex: index, Text: interactionText(text.String(), s.UserInput.Query),
+	})
+	const open, close = "<USER_REQUEST>", "</USER_REQUEST>"
+	if start, end := strings.Index(event.Text, open), strings.LastIndex(event.Text, close); start >= 0 && end >= start+len(open) {
+		event.Text = event.Text[start+len(open) : end]
+	}
+	event.Text = strings.TrimSpace(event.Text)
+	var media []transcriptMedia
+	for _, item := range s.UserInput.Media {
+		media = append(media, transcriptMedia{MimeType: item.MimeType, URI: item.URI, DisplayName: item.DisplayName})
+	}
+	return (transcriptStep{Media: media}).withUserMedia(event)
+}
+
 type pendingTrajectory struct {
 	id    string
 	steps []desktopInteractionStep
 }
 
-// Decode one step at a time; only waiting steps are retained in memory.
+// Decode one step at a time; only waiting interactions and queued input are retained.
 func (p *pendingTrajectory) decode(input io.Reader) error {
 	p.id, p.steps = "", nil
 	decoder := json.NewDecoder(input)
@@ -106,7 +161,7 @@ func (p *pendingTrajectory) decode(input io.Reader) error {
 					if err := decoder.Decode(&step); err != nil {
 						return err
 					}
-					if step.Status == waitingStep && step.RequestedInteraction != nil {
+					if step.queuedInput() || step.Status == waitingStep && step.RequestedInteraction != nil {
 						p.steps = append(p.steps, step)
 					}
 				}
@@ -273,7 +328,7 @@ func (c *Client) interactionState(id string) *desktopInteractionState {
 	return state.(*desktopInteractionState)
 }
 
-// PendingInteractions refreshes active Desktop prompts and their RPC metadata.
+// PendingInteractions refreshes active Desktop prompts, queued input, and interaction RPC metadata.
 func (c *Client) PendingInteractions(ctx context.Context, id string) ([]protocol.TimelineEvent, error) {
 	if err := validateID(id); err != nil {
 		return nil, err
@@ -295,6 +350,15 @@ func (c *Client) refreshInteractions(ctx context.Context, id string, state *desk
 	var events []protocol.TimelineEvent
 	pending := make(map[string]desktopInteraction)
 	for _, step := range trajectory.steps {
+		if step.queuedInput() {
+			event := step.queuedMessage(id)
+			if event.Text != "" || len(event.Data) != 0 {
+				events = append(events, event)
+			}
+		}
+		if step.Status != waitingStep || step.RequestedInteraction == nil {
+			continue
+		}
 		interaction, title := step.interaction(trajectory.id)
 		if interaction.Kind == "" || interaction.TrajectoryID == "" || interaction.StepIndex < 0 {
 			continue

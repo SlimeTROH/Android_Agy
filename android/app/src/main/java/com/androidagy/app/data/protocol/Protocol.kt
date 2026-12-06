@@ -2,6 +2,7 @@ package com.androidagy.app.data.protocol
 
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -49,9 +50,11 @@ object Wire {
     const val PLAN_UPDATE = "plan_update"
 
     const val HOST_STATUS = "host.status"
+    const val HOST_SCREENSHOT = "host.screenshot"
     const val TIMELINE_EVENT = "timeline.event"
     const val SESSION_STATUS = "session.status"
     const val EVENTS_REPLAY = "events.replay"
+    const val ENCRYPTED_FRAME = "e2ee.frame"
     const val SESSIONS_LIST = "sessions.list"
     const val SESSIONS_GET = "sessions.get"
     const val SESSIONS_CREATE = "sessions.create"
@@ -106,6 +109,21 @@ data class EngineStatus(val engine: String, val available: Boolean, val detail: 
 
 @Serializable
 data class HostStatus(val host: HostInfo, val engines: List<EngineStatus>)
+
+@Serializable
+data class HostScreenshotRequest(val display: Int = 0, val maxWidth: Int = 0, val quality: Int = 0)
+
+@Serializable
+data class HostScreenshotResponse(
+    val mimeType: String,
+    val width: Int,
+    val height: Int,
+    val display: Int,
+    val displayCount: Int,
+    val sizeBytes: Int,
+    val capturedAt: String,
+    val dataBase64: String,
+)
 
 @Serializable
 data class UsageMetrics(
@@ -175,6 +193,8 @@ data class TimelineEvent(
     val data: JsonElement? = null,
     val usage: UsageMetrics? = null,
     val modelName: String? = null,
+    @Transient internal val localSendId: String? = null,
+    @Transient internal val awaitingUserEcho: Boolean = false,
 ) {
     val attachments: List<AttachmentRef>
         get() {
@@ -265,6 +285,7 @@ data class SessionUpdate(
     val kind: String,
     val localPath: String? = null,
     val downloadUrl: String? = null,
+    val ciphertextSha256: String? = null,
 )
 @Serializable data class ModelInfo(val id: String, val name: String, val engine: String)
 @Serializable data class ModelList(val models: List<ModelInfo>)
@@ -324,6 +345,9 @@ data class SessionUpdate(
     val expiresAt: String,
     val hostName: String? = null,
     val tlsPin: String? = null,
-)
+    val e2eeKey: String? = null,
+) {
+    override fun toString(): String = "PairQrPayload(v=$v, hostId=$hostId, expiresAt=$expiresAt)"
+}
 @Serializable data class ReplayRequest(val afterSeq: Long)
 @Serializable data class ReplayResponse(val events: List<Envelope>, val oldestSeq: Long, val latestSeq: Long, val gap: Boolean)
