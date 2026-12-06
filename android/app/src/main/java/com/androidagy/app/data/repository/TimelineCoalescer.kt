@@ -2,8 +2,64 @@ package com.androidagy.app.data.repository
 
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.Wire
+import java.time.Duration
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+
+private val userPromptMetadata = Regex(
+    """<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>.*?</\1>""",
+    RegexOption.DOT_MATCHES_ALL,
+)
+private val mirroredPromptWindow = Duration.ofSeconds(15)
+
+internal fun String.cleanUserPrompt(): String {
+    val open = "<USER_REQUEST>"
+    val start = indexOf(open)
+    val end = lastIndexOf("</USER_REQUEST>")
+    if (start >= 0 && end >= start + open.length) {
+        return substring(start + open.length, end).trim()
+    }
+    return replace(userPromptMetadata, "").trim()
+}
+
+private fun TimelineEvent.promptText(): String =
+    (text?.takeIf(String::isNotEmpty) ?: (data as? JsonPrimitive)?.contentOrNull).orEmpty().cleanUserPrompt()
+
+private fun TimelineEvent.mirrorsUserMessage(other: TimelineEvent, allowUntimed: Boolean): Boolean {
+    if (sessionId != other.sessionId || engine == other.engine) return false
+    val time = timestamp(timestamp)
+    val otherTime = timestamp(other.timestamp)
+    if (time != null && otherTime != null) {
+        if (Duration.between(time, otherTime).abs() > mirroredPromptWindow) return false
+    } else if (!allowUntimed) return false
+    return promptText() == other.promptText() && attachments.map { it.id } == other.attachments.map { it.id }
+}
+
+internal fun mergeTimelineHistory(
+    history: List<TimelineEvent>,
+    recent: List<TimelineEvent>,
+    revision: Long,
+    loadedRevision: Long,
+    afterGap: Boolean,
+): List<TimelineEvent> {
+    val known = history.toHashSet()
+    val newest = history.mapNotNull { timestamp(it.timestamp) }.maxOrNull()
+    val historyPrompts = history.filter { it.type == Wire.USER_MESSAGE }
+    val recentStart = revision - recent.size + 1L
+    val tail = recent.filterIndexed { index, event ->
+        if (event in known) return@filterIndexed false
+        val time = timestamp(event.timestamp)
+        val keep = when {
+            history.isEmpty() && !afterGap -> true
+            newest != null && time != null -> time > newest
+            else -> recentStart + index > loadedRevision
+        }
+        keep && (event.type != Wire.USER_MESSAGE || historyPrompts.none { event.mirrorsUserMessage(it, allowUntimed = false) })
+    }
+    return history + tail
+}
 
 data class TimelineState(
     val timeline: List<TimelineEvent> = emptyList(),
@@ -16,6 +72,10 @@ object TimelineCoalescer {
     fun append(state: TimelineState, event: TimelineEvent): TimelineState {
         if (event.type == Wire.USAGE_UPDATE) return state
         val items = state.timeline
+        if (event.type == Wire.USER_MESSAGE) {
+            val lastPrompt = items.lastOrNull { it.type == Wire.USER_MESSAGE && it.sessionId == event.sessionId }
+            if (lastPrompt?.mirrorsUserMessage(event, allowUntimed = true) == true) return state
+        }
         val previous = items.lastOrNull()
         val timeline = when {
             previous != null && mergesText(previous, event) ->

@@ -187,7 +187,7 @@ data class TimelineEvent(
 
 @Serializable
 data class SessionCreate(
-    val engine: String,
+    val engine: String? = null,
     val title: String? = null,
     val cwd: String? = null,
     val model: String? = null,

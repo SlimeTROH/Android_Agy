@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.UsageDisplay
 import com.androidagy.app.data.protocol.Wire
+import com.androidagy.app.data.repository.cleanUserPrompt
 import com.androidagy.app.ui.attachments.SentAttachment
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -262,21 +263,6 @@ private fun String?.permissionLabel() = when (this) {
 private fun TimelineEvent.approvalReason(): String? {
     val message = (data as? JsonObject)?.string("reason") ?: text
     return message?.takeIf(String::isNotBlank)
-}
-
-private val userPromptMetadata = Regex(
-    """<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>.*?</\1>""",
-    RegexOption.DOT_MATCHES_ALL,
-)
-
-internal fun String.cleanUserPrompt(): String {
-    val open = "<USER_REQUEST>"
-    val start = indexOf(open)
-    val end = lastIndexOf("</USER_REQUEST>")
-    if (start >= 0 && end >= start + open.length) {
-        return substring(start + open.length, end).trim()
-    }
-    return replace(userPromptMetadata, "").trim()
 }
 
 private fun String?.stopReasonLabel(): String? = when (this) {

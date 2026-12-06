@@ -31,6 +31,7 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	work := t.TempDir()
+	stateDir := filepath.Join(work, "bridge")
 	cwd := filepath.Join(work, "conversation 一 % fixture")
 	if err := os.Mkdir(cwd, 0700); err != nil {
 		t.Fatal(err)
@@ -42,8 +43,10 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedDone := make(chan protocol.TimelineEvent, 1)
+	// Carry the ACP registration into the bridge so this fixture tests a
+	// resumed ACP session even though its transcript also appears in Desktop.
 	seed, err := acp.New(acp.Config{
-		Command: cli, AppDataDir: "antigravity", StatePath: filepath.Join(work, "setup.json"),
+		Command: cli, AppDataDir: "antigravity", StatePath: filepath.Join(stateDir, "acp.json"),
 		Emit: func(event protocol.TimelineEvent) {
 			if event.Type == protocol.EventDone {
 				seedDone <- event
@@ -106,7 +109,7 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 	if err := os.Mkdir(fallback, 0700); err != nil {
 		t.Fatal(err)
 	}
-	conn, hostID := connectDisposableBridge(t, root, fallback, cli)
+	conn, hostID := connectDisposableBridge(t, root, stateDir, fallback, cli)
 	defer conn.Close()
 	smokeAssertSingleSession(t, conn, hostID, id)
 	var history protocol.SessionDetail
@@ -187,7 +190,7 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 	t.Log("Unified shared-store resume preserved history and exact cwd, updated mode and approval, deduplicated the session, and emitted one live turn")
 }
 
-func connectDisposableBridge(t *testing.T, root, workspace, cli string) (*websocket.Conn, string) {
+func connectDisposableBridge(t *testing.T, root, stateDir, workspace, cli string) (*websocket.Conn, string) {
 	t.Helper()
 	dir := t.TempDir()
 	address := freeAddress(t)
@@ -195,7 +198,7 @@ func connectDisposableBridge(t *testing.T, root, workspace, cli string) (*websoc
 	pairAddress := freeAddress(t)
 	_, pairPort, _ := net.SplitHostPort(pairAddress)
 	startBinary(t, root, dir, "bridge", "--mode", "direct", "--listen", address, "--public-url", origin,
-		"--pair-port", pairPort, "--state-dir", filepath.Join(dir, "bridge"), "--workspace", workspace, "--agy", cli)
+		"--pair-port", pairPort, "--state-dir", stateDir, "--workspace", workspace, "--agy", cli)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	defer transport.CloseIdleConnections()

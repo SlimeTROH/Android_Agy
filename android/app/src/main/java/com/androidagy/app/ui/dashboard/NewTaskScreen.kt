@@ -155,7 +155,7 @@ fun NewTaskScreen(
     fun submit(text: String) {
         if (!canCreate || submitting) return
         val request = SessionCreate(
-            engine = Wire.ACP, title = title.optional(), cwd = cwd, model = model.optional(),
+            engine = null, title = title.optional(), cwd = cwd, model = model.optional(),
             projectId = selected?.projectId, mode = mode.optional(), effort = effort.optional(), approvalPolicy = approval,
         )
         submitting = true

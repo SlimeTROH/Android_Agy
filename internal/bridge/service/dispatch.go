@@ -126,6 +126,13 @@ func (d *daemon) create(ctx context.Context, request protocol.Envelope) (protoco
 	if input.Engine != "" && input.Engine != protocol.EngineACP && input.Engine != protocol.EngineDesktop {
 		return protocol.SessionSummary{}, failure(protocol.CodeBadRequest, "unknown engine value")
 	}
+	if input.Engine != protocol.EngineACP && input.Mode == "" && input.Effort == "" &&
+		(input.ApprovalPolicy == "" || input.ApprovalPolicy == protocol.ApprovalAsk) && d.desktop.Health(ctx) == nil {
+		projectID := d.desktopProjectID(ctx, input)
+		if projectID != "" || input.CWD == "" {
+			return d.createDesktop(ctx, input, projectID)
+		}
+	}
 	project := d.selectedProject(ctx, input.ProjectID)
 	if input.CWD == "" && project.Path != "" {
 		input.CWD = project.Path
@@ -172,6 +179,45 @@ func (d *daemon) create(ctx context.Context, request protocol.Envelope) (protoco
 		}
 	}
 	return summary, nil
+}
+
+func (d *daemon) desktopProjectID(ctx context.Context, input protocol.SessionCreate) string {
+	// Older ACP workspaces use their normalized absolute path as the project ID.
+	if id := input.ProjectID; id != "" && !strings.HasPrefix(id, "acp:") && !filepath.IsAbs(id) {
+		return id
+	}
+	cwd := input.CWD
+	if cwd == "" && len(d.workspaces) > 0 {
+		cwd = d.workspaces[0].Path
+	}
+	if cwd != "" {
+		projects, _ := d.desktop.Projects(ctx)
+		path := protocol.ACPProjectID(cwd)
+		for _, project := range projects {
+			if protocol.ACPProjectID(project.Path) == path {
+				return project.ID
+			}
+		}
+	}
+	return ""
+}
+
+func (d *daemon) createDesktop(ctx context.Context, input protocol.SessionCreate, projectID string) (protocol.SessionSummary, error) {
+	native, err := d.desktop.Create(ctx, protocol.SessionCreate{
+		Title: input.Title, Model: input.Model, ProjectID: projectID, EnvironmentID: input.EnvironmentID,
+	})
+	if err != nil {
+		return native, err
+	}
+	native = d.mergeSession(native, protocol.SessionSummary{})
+	d.desktopCatalog.Store(native.ID, native)
+	d.publishSummary(native)
+	if strings.TrimSpace(input.Prompt) != "" || len(input.Attachments) != 0 {
+		if err := d.send(ctx, unifiedSession{desktop: native}, input.Prompt, input.Attachments); err != nil {
+			native.InitialPromptError = err.Error()
+		}
+	}
+	return native, nil
 }
 
 func (d *daemon) sessionCommand(ctx context.Context, request protocol.Envelope) (any, error) {

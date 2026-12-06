@@ -226,6 +226,14 @@ func (d *daemon) ensureSession(ctx context.Context, current unifiedSession) (pro
 
 func (d *daemon) getSession(ctx context.Context, current unifiedSession, limit int, desktopRunning bool) (protocol.SessionDetail, error) {
 	summary := d.mergeSession(current.desktop, current.acp)
+	if current.desktop.ID != "" && current.acp.ID == "" {
+		history, err := d.desktop.History(summary.ID, limit)
+		if err != nil {
+			return protocol.SessionDetail{}, err
+		}
+		d.fillContextWindow(ctx, &summary)
+		return sessionDetail(summary, history), nil
+	}
 	if !desktopRunning {
 		loaded, err := d.ensureSession(ctx, current)
 		if err == nil {
@@ -301,22 +309,22 @@ func (d *daemon) update(ctx context.Context, current unifiedSession, input proto
 
 func (d *daemon) send(ctx context.Context, current unifiedSession, text string, refs []protocol.AttachmentRef) error {
 	summary := d.mergeSession(current.desktop, current.acp)
-	if current.desktop.Status == protocol.StatusRunning && !d.acp.IsRunning(summary.ID) {
+	acpRunning := d.acp.IsRunning(summary.ID)
+	if current.desktop.Status == protocol.StatusRunning && !acpRunning {
 		return failure(protocol.CodeBusy, "session is running in Antigravity Desktop")
 	}
-	if d.acp.IsRunning(summary.ID) {
+	if acpRunning {
 		return acp.ErrBusy
+	}
+	if current.desktop.ID != "" && current.desktopErr == nil && current.acp.ID == "" {
+		return d.sendDesktop(ctx, summary, text, refs)
 	}
 	loaded, err := d.ensureSession(ctx, current)
 	if err != nil {
 		if !errors.Is(err, acp.ErrUnavailable) || current.desktop.ID == "" || current.desktopErr != nil {
 			return err
 		}
-		saved, err := d.attachments.save(ctx, summary, refs)
-		if err != nil {
-			return err
-		}
-		return d.desktop.SendWithAttachments(ctx, summary.ID, text, saved)
+		return d.sendDesktop(ctx, summary, text, refs)
 	}
 	summary = d.mergeSession(current.desktop, loaded)
 	saved, err := d.attachments.save(ctx, summary, refs)
@@ -337,6 +345,14 @@ func (d *daemon) send(ctx context.Context, current unifiedSession, text string, 
 		d.turns.finish(summary.ID)
 	}
 	return err
+}
+
+func (d *daemon) sendDesktop(ctx context.Context, summary protocol.SessionSummary, text string, refs []protocol.AttachmentRef) error {
+	saved, err := d.attachments.save(ctx, summary, refs)
+	if err != nil {
+		return err
+	}
+	return d.desktop.SendWithAttachments(ctx, summary.ID, text, saved)
 }
 
 func (d *daemon) deleteSession(ctx context.Context, current unifiedSession, id string, running bool) error {

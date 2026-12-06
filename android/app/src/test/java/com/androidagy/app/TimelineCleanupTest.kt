@@ -2,7 +2,7 @@ package com.androidagy.app
 
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.Wire
-import com.androidagy.app.ui.session.cleanUserPrompt
+import com.androidagy.app.data.repository.cleanUserPrompt
 import com.androidagy.app.ui.session.isVisibleInTimeline
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

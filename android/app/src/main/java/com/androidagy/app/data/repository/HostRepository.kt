@@ -290,20 +290,9 @@ class HostRepository(
             val revision = _state.value.hostStates[link.profile.hostId]?.sessions?.get(sessionId)?.revision ?: 0L
             val detail = link.socket.request<SessionDetail>(Wire.SESSIONS_GET, sessionId,
                 ProtocolJson.encodeToJsonElement(SessionGet(historyLimit = 100)))
-            val known = detail.history.toHashSet()
-            val newest = detail.history.mapNotNull { event -> timestamp(event.timestamp) }.maxOrNull()
             updateSession(link, sessionId) { current ->
-                val recentStart = current.revision - current.recent.size + 1L
-                val tail = current.recent.filterIndexed { index, event ->
-                    if (event in known) return@filterIndexed false
-                    val time = timestamp(event.timestamp)
-                    when {
-                        detail.history.isEmpty() && !afterGap -> true
-                        newest != null && time != null -> time > newest
-                        else -> recentStart + index > revision
-                    }
-                }
-                val rebuilt = TimelineCoalescer.reduce(detail.history + tail)
+                val merged = mergeTimelineHistory(detail.history, current.recent, current.revision, revision, afterGap)
+                val rebuilt = TimelineCoalescer.reduce(merged)
                 val summary = preferLatest(current.summary, detail.session)
                 val responded = detail.history.filter { it.type == Wire.PERMISSION_RESPONSE }.map(TimelineEvent::permissionId).toSet()
                 val pending = when {

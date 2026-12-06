@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,11 @@ import (
 
 func TestMain(m *testing.M) {
 	if os.Getenv("ANDROIDAGY_TEST_BRIDGE_HISTORY_ACP") == "1" && len(os.Args) > 1 && os.Args[1] == "acp" {
+		if started := os.Getenv("ANDROIDAGY_TEST_BRIDGE_ACP_STARTED"); started != "" {
+			if err := os.WriteFile(started, nil, 0600); err != nil {
+				os.Exit(1)
+			}
+		}
 		if err := serveHistoryACP(); err != nil {
 			os.Exit(1)
 		}
@@ -28,7 +34,10 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-const historyFixtureReplay = "untimed ACP replay"
+const (
+	historyFixtureReplay    = "untimed ACP replay"
+	routingFixtureSessionID = "fixture-acp-created"
+)
 
 func serveHistoryACP() error {
 	scanner := bufio.NewScanner(os.Stdin)
@@ -51,6 +60,12 @@ func serveHistoryACP() error {
 		switch request.Method {
 		case "initialize":
 			result["protocolVersion"] = 1
+		case "session/new":
+			result["sessionId"] = routingFixtureSessionID
+			result["modes"] = map[string]any{
+				"currentModeId":  "default",
+				"availableModes": []map[string]string{{"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"}},
+			}
 		case "session/prompt":
 			result["stopReason"] = "end_turn"
 		case "session/load":
@@ -70,6 +85,74 @@ func serveHistoryACP() error {
 		}
 	}
 	return scanner.Err()
+}
+
+func newRoutingACPManager(t *testing.T) (*acp.Manager, string) {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := filepath.Join(t.TempDir(), "acp-started")
+	manager, err := acp.New(acp.Config{
+		Command: executable,
+		Env:     []string{"ANDROIDAGY_TEST_BRIDGE_HISTORY_ACP=1", "ANDROIDAGY_TEST_BRIDGE_ACP_STARTED=" + started},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	return manager, started
+}
+
+func assertACPDidNotStart(t *testing.T, started string) {
+	t.Helper()
+	if _, err := os.Stat(started); !os.IsNotExist(err) {
+		t.Fatalf("native Desktop session started ACP: %v", err)
+	}
+}
+
+func TestNativeDesktopSessionReadsAndSendsWithoutACP(t *testing.T) {
+	const id, recorded, followup = "native-followup", "Desktop transcript", "Follow-up from phone"
+	home := t.TempDir()
+	transcript := filepath.Join(home, ".gemini", "antigravity", "brain", id, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	step := protocol.JSON(map[string]any{"type": "USER_INPUT", "content": recorded, "created_at": time.Now().UTC()})
+	if err := os.WriteFile(transcript, append(step, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var gets, sends atomic.Int32
+	client := newDesktopTestClient(t, home, func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case testConversationService + "ListConversations":
+			_, _ = io.WriteString(w, `{"conversations":[]}`)
+		case testConversationService + "GetConversation":
+			gets.Add(1)
+			_, _ = io.WriteString(w, `{"id":"native-followup","annotations":{"title":"Desktop task"}}`)
+		case testLanguageService + "SendUserCascadeMessage":
+			sends.Add(1)
+			assertDesktopPrompt(t, req, id, followup)
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			t.Errorf("unexpected Desktop request: %s", req.URL.Path)
+			http.NotFound(w, req)
+		}
+	})
+	manager, started := newRoutingACPManager(t)
+	d := &daemon{desktop: client, acp: manager, workspaces: []protocol.WorkspaceInfo{{Path: home}}}
+	result, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsGet, SessionID: id})
+	if detail, ok := result.(protocol.SessionDetail); err != nil || !ok || detail.Session.ID != id ||
+		detail.Session.Engine != protocol.EngineDesktop || countUserPrompt(detail.History, recorded) != 1 || gets.Load() == 0 {
+		t.Fatalf("native session read = %+v, %v; Desktop gets=%d", result, err, gets.Load())
+	}
+	assertACPDidNotStart(t, started)
+	if _, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsSend, SessionID: id,
+		Data: protocol.JSON(protocol.SessionSend{Text: followup})}); err != nil || sends.Load() != 1 {
+		t.Fatalf("native session send = %v; Desktop sends=%d", err, sends.Load())
+	}
+	assertACPDidNotStart(t, started)
 }
 
 func TestGetSessionUsesCachedLiveACPWithDesktopHistory(t *testing.T) {
