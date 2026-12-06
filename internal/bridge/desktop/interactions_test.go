@@ -28,6 +28,52 @@ func TestPendingTrajectoryRetryDiscardsPartialSnapshot(t *testing.T) {
 	}
 }
 
+func TestApprovalDetailsFromNativeToolAndInteractionFields(t *testing.T) {
+	var trajectory pendingTrajectory
+	raw := `{"trajectory":{"trajectoryId":"fixture","steps":[
+	  {"status":"CORTEX_STEP_STATUS_WAITING","type":"CORTEX_STEP_TYPE_RUN_COMMAND","stepIndex":3155,
+	   "runCommand":{"commandLine":"echo AndroidAgy approval quick-action test OK","proposedCommandLine":"echo AndroidAgy approval quick-action test OK","cwd":"D:/fixture"},
+	   "metadata":{"toolCall":{"name":"run_command","argumentsJson":"{\"BypassSandbox\":true,\"CommandLine\":\"echo AndroidAgy approval quick-action test OK\",\"toolSummary\":\"Test harmless approval prompt\"}"}},
+	   "requestedInteraction":{"permission":{"actionDescription":"Execute shell command","resource":{"action":"run","target":"terminal"}}}},
+	  {"status":"CORTEX_STEP_STATUS_WAITING","toolCall":{"name":"run_command","args":{"Command":"echo fallback","WorkingDirectory":"D:/commands","BypassSandbox":false}},
+	   "requestedInteraction":{"runCommand":{}}},
+	  {"status":"CORTEX_STEP_STATUS_WAITING","toolCall":{"args":{"Path":"D:/report.txt"}},
+	   "requestedInteraction":{"filePermission":{"absolutePathUri":"file:///D:/report.txt","actionDescription":"Antigravity 正在等待回复"}}},
+	  {"status":"CORTEX_STEP_STATUS_WAITING","requestedInteraction":{"permission":{"resource":{"action":"read","target":"workspace"}}}}
+	]}}`
+	if err := trajectory.decode(strings.NewReader(raw)); err != nil || len(trajectory.steps) != 4 {
+		t.Fatalf("decode approval fixtures: %v (%d steps)", err, len(trajectory.steps))
+	}
+	permission, title := trajectory.steps[0].interaction(trajectory.id)
+	if permission.Kind != "permission" || permission.CommandLine != "echo AndroidAgy approval quick-action test OK" ||
+		permission.CWD != "D:/fixture" || permission.BypassSandbox == nil || !*permission.BypassSandbox ||
+		permission.ToolSummary != "Test harmless approval prompt" || permission.Resource == nil ||
+		permission.Resource.Action != "run" || permission.Resource.Target != "terminal" || title != "Execute shell command" {
+		t.Fatalf("command permission lost native details: %+v, title %q", permission, title)
+	}
+	allowed, err := permission.response(protocol.PermissionRespond{Decision: protocol.DecisionAllowOnce})
+	if err != nil || string(protocol.JSON(allowed)) != `{"permission":{"allow":true,"scope":"PERMISSION_SCOPE_ONCE","userDenyInstruction":""},"stepIndex":3155,"trajectoryId":"fixture"}` {
+		t.Fatalf("native permission response changed: %s (%v)", protocol.JSON(allowed), err)
+	}
+	command, title := trajectory.steps[1].interaction(trajectory.id)
+	if command.CommandLine != "echo fallback" || command.CWD != "D:/commands" ||
+		command.BypassSandbox == nil || *command.BypassSandbox || title != "echo fallback" {
+		t.Fatalf("fallback command details: %+v, title %q", command, title)
+	}
+	allowCommand, err := command.response(protocol.PermissionRespond{Decision: protocol.DecisionAllowOnce})
+	if err != nil || string(protocol.JSON(allowCommand)) != `{"runCommand":{"confirm":true,"proposedCommandLine":"echo fallback","submittedCommandLine":"echo fallback"},"stepIndex":1,"trajectoryId":"fixture"}` {
+		t.Fatalf("native command response changed: %s (%v)", protocol.JSON(allowCommand), err)
+	}
+	file, title := trajectory.steps[2].interaction(trajectory.id)
+	if file.AbsolutePathURI != "file:///D:/report.txt" || file.Path != "D:/report.txt" || title != file.AbsolutePathURI {
+		t.Fatalf("file details: %+v, title %q", file, title)
+	}
+	_, title = trajectory.steps[3].interaction(trajectory.id)
+	if title != "workspace" {
+		t.Fatalf("missing resource-only title: %q", title)
+	}
+}
+
 func TestDesktopPendingInteractionsAndResponses(t *testing.T) {
 	client := New(t.TempDir())
 	const id = "test-session"

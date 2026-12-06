@@ -166,7 +166,7 @@ class AgyMonitorService : Service() {
                         continue
                     }
                     val summary = agy.repository.state.value.hostStates[approval.hostId]?.sessions?.get(event.sessionId)?.summary
-                    val display = formatAlertDisplay(kind, event.sessionId, summary, event.title)
+                    val display = formatAlertDisplay(kind, summary, event)
                     val actions = quickApprovalDecisions(kind).map { decision ->
                         approvalAction(ApprovalNotificationAction(key, decision))
                     }
@@ -191,7 +191,7 @@ class AgyMonitorService : Service() {
             if (agy.repository.isForegroundSession(update.hostId, sessionId)) return@collect
             val tag = "task/${update.hostId}/$sessionId/$now"
             val summary = agy.repository.state.value.hostStates[update.hostId]?.sessions?.get(sessionId)?.summary
-            val display = formatAlertDisplay(TaskAlertKind.COMPLETION, sessionId, summary, update.event.title)
+            val display = formatAlertDisplay(TaskAlertKind.COMPLETION, summary)
             updateNotification(tag, alertNotificationId(tag),
                 alert(tag, display.title, display.detail, update.hostId, sessionId))
         }

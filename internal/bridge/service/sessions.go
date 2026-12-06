@@ -322,16 +322,24 @@ func (d *daemon) getSession(ctx context.Context, current unifiedSession, limit i
 		end = min(max(0, *before), end)
 	}
 	start := max(0, end-limit)
-	return sessionDetailWithPending(summary, history[start:end], start > 0, start, d.pendingDesktopInteractions(ctx, current.desktop, before)), nil
+	return sessionDetail(summary, history[start:end], start > 0, start), nil
 }
 
 func (d *daemon) pendingDesktopInteractions(ctx context.Context, session protocol.SessionSummary, before *int) []protocol.TimelineEvent {
-	if before == nil && session.ID != "" && session.Status == protocol.StatusRunning {
-		if pending, err := d.desktop.PendingInteractions(ctx, session.ID); err == nil {
-			return pending
-		}
+	if before != nil || session.ID == "" {
+		return nil
 	}
-	return nil
+	if session.Status != protocol.StatusRunning || session.Archived {
+		return []protocol.TimelineEvent{}
+	}
+	pending, err := d.desktop.PendingInteractions(ctx, session.ID)
+	if err != nil {
+		return nil
+	}
+	if pending == nil {
+		return []protocol.TimelineEvent{}
+	}
+	return pending
 }
 
 func (d *daemon) update(ctx context.Context, current unifiedSession, input protocol.SessionUpdate, desktopRunning bool) (protocol.SessionSummary, error) {

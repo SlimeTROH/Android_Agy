@@ -1,12 +1,31 @@
 package service
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
+
+func TestDesktopApprovalSnapshotSeparatesHistoricalRequestsAndExplicitEmpty(t *testing.T) {
+	summary := protocol.SessionSummary{ID: "desktop", Engine: protocol.EngineDesktop, Status: protocol.StatusRunning}
+	old := protocol.TimelineEvent{Type: protocol.EventPermissionRequest, PermissionID: "old", SessionID: summary.ID}
+	live := protocol.TimelineEvent{Type: protocol.EventPermissionRequest, PermissionID: "live", SessionID: summary.ID}
+	detail := sessionDetailWithPending(summary, []protocol.TimelineEvent{old}, false, 0, []protocol.TimelineEvent{live})
+	if len(detail.History) != 2 || detail.History[0].PermissionID != "old" || detail.History[1].PermissionID != "live" ||
+		detail.PendingPermissions == nil ||
+		len(*detail.PendingPermissions) != 1 || (*detail.PendingPermissions)[0].PermissionID != "live" {
+		t.Fatalf("historical messages polluted the approval snapshot: %+v", detail)
+	}
+	empty := sessionDetailWithPending(summary, []protocol.TimelineEvent{old}, false, 0, []protocol.TimelineEvent{})
+	var wire map[string]json.RawMessage
+	_ = json.Unmarshal(protocol.JSON(empty), &wire)
+	if string(wire["pendingPermissions"]) != "[]" {
+		t.Fatalf("an authoritative empty snapshot was omitted: %s", protocol.JSON(empty))
+	}
+}
 
 func TestSessionDetailAdjustsCursorForFrameLimit(t *testing.T) {
 	summary := protocol.SessionSummary{ID: "desktop", Title: strings.Repeat("t", protocol.MaxEncryptedPlaintextBytes-(64<<10))}

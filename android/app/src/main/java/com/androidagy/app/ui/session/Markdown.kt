@@ -28,11 +28,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -47,6 +52,7 @@ import org.commonmark.node.HtmlBlock
 import org.commonmark.node.HtmlInline
 import org.commonmark.node.IndentedCodeBlock
 import org.commonmark.node.ListBlock
+import org.commonmark.node.Link
 import org.commonmark.node.Node
 import org.commonmark.node.OrderedList
 import org.commonmark.node.Paragraph
@@ -65,23 +71,22 @@ internal fun inlineCodeStyle(colors: ColorScheme): SpanStyle = SpanStyle(
 )
 
 @Composable
-internal fun Markdown(content: String) {
+internal fun Markdown(content: String, onFile: ((String) -> Unit)? = null) {
     val parsed = remember(content) { markdownParser.parse(content) }
-    SelectionContainer {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            parsed.children().forEach { MarkdownBlock(it) }
-        }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        parsed.children().forEach { MarkdownBlock(it, onFile) }
     }
 }
 
 @Composable
-private fun MarkdownBlock(node: Node) {
+private fun MarkdownBlock(node: Node, onFile: ((String) -> Unit)?) {
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
     val codeStyle = inlineCodeStyle(colors)
+    val links = TextLinkStyles(style = SpanStyle(color = colors.primary, textDecoration = TextDecoration.Underline))
     when (node) {
-        is Heading -> Text(
-            node.inlineText(codeStyle),
+        is Heading -> MarkdownTextBlock(
+            node.inlineText(codeStyle, links, onFile),
             style = when (node.level) {
                 1 -> typography.headlineSmall
                 2 -> typography.titleLarge
@@ -89,12 +94,12 @@ private fun MarkdownBlock(node: Node) {
             },
             fontWeight = FontWeight.SemiBold,
         )
-        is Paragraph -> Text(node.inlineText(codeStyle), style = typography.bodyLarge)
+        is Paragraph -> MarkdownTextBlock(node.inlineText(codeStyle, links, onFile), style = typography.bodyLarge)
         is FencedCodeBlock -> CodePanel(node.info?.substringBefore(' ')?.ifBlank { "代码" } ?: "代码", node.literal)
         is IndentedCodeBlock -> CodePanel("代码", node.literal)
         is HtmlBlock -> CodePanel("HTML", node.literal)
         is ThematicBreak -> HorizontalDivider()
-        is ListBlock -> MarkdownList(node)
+        is ListBlock -> MarkdownList(node, onFile)
         is BlockQuote -> {
             Surface(
                 Modifier.fillMaxWidth(),
@@ -102,16 +107,25 @@ private fun MarkdownBlock(node: Node) {
                 color = colors.surfaceContainer,
             ) {
                 Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    node.children().forEach { MarkdownBlock(it) }
+                    node.children().forEach { MarkdownBlock(it, onFile) }
                 }
             }
         }
-        else -> node.children().forEach { MarkdownBlock(it) }
+        else -> node.children().forEach { MarkdownBlock(it, onFile) }
     }
 }
 
 @Composable
-private fun MarkdownList(list: ListBlock) {
+private fun MarkdownTextBlock(text: AnnotatedString, style: TextStyle, fontWeight: FontWeight? = null) {
+    if (text.getLinkAnnotations(0, text.length).isEmpty()) {
+        SelectionContainer { Text(text, style = style, fontWeight = fontWeight) }
+    } else {
+        Text(text, style = style, fontWeight = fontWeight)
+    }
+}
+
+@Composable
+private fun MarkdownList(list: ListBlock, onFile: ((String) -> Unit)?) {
     val start = (list as? OrderedList)?.markerStartNumber ?: 1
     Column(verticalArrangement = Arrangement.spacedBy(if (list.isTight) 4.dp else 8.dp)) {
         list.children().forEachIndexed { index, item ->
@@ -122,7 +136,7 @@ private fun MarkdownList(list: ListBlock) {
                     style = MaterialTheme.typography.bodyLarge,
                 )
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    item.children().forEach { MarkdownBlock(it) }
+                    item.children().forEach { MarkdownBlock(it, onFile) }
                 }
             }
         }
@@ -131,24 +145,35 @@ private fun MarkdownList(list: ListBlock) {
 
 private fun Node.children(): Sequence<Node> = generateSequence(firstChild) { it.next }
 
-private fun Node.inlineText(codeStyle: SpanStyle): AnnotatedString = buildAnnotatedString {
-    children().forEach { appendInline(it, codeStyle) }
+private fun Node.inlineText(codeStyle: SpanStyle, links: TextLinkStyles, onFile: ((String) -> Unit)?): AnnotatedString = buildAnnotatedString {
+    children().forEach { appendInline(it, codeStyle, links, onFile) }
 }
 
-private fun AnnotatedString.Builder.appendInline(node: Node, codeStyle: SpanStyle) {
+private fun AnnotatedString.Builder.appendInline(node: Node, codeStyle: SpanStyle, links: TextLinkStyles, onFile: ((String) -> Unit)?) {
+    fun children() = node.children().forEach { appendInline(it, codeStyle, links, onFile) }
     when (node) {
         is MarkdownText -> append(node.literal)
         is Code -> withStyle(codeStyle) { append(node.literal) }
         is StrongEmphasis -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-            node.children().forEach { appendInline(it, codeStyle) }
+            children()
         }
         is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-            node.children().forEach { appendInline(it, codeStyle) }
+            children()
+        }
+        is Link -> {
+            val destination = node.destination
+            val path = filePath(destination)
+            when {
+                path != null && onFile != null -> withLink(LinkAnnotation.Clickable(destination, links) { onFile(path) }) { children() }
+                destination.startsWith("https://", true) || destination.startsWith("http://", true) ->
+                    withLink(LinkAnnotation.Url(destination, links)) { children() }
+                else -> children()
+            }
         }
         is SoftLineBreak -> append(' ')
         is HardLineBreak -> append('\n')
         is HtmlInline -> append(node.literal)
-        else -> node.children().forEach { appendInline(it, codeStyle) }
+        else -> children()
     }
 }
 
@@ -170,13 +195,15 @@ internal fun CodePanel(title: String, source: String) {
                 CopyButton(title, source)
             }
             HorizontalDivider()
-            Text(
-                source.removeSuffix("\n"),
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(12.dp),
-                style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
-                softWrap = false,
-            )
+            SelectionContainer {
+                Text(
+                    source.removeSuffix("\n"),
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(12.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    softWrap = false,
+                )
+            }
         }
     }
 }

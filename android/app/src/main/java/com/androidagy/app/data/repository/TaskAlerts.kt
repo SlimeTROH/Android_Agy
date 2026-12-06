@@ -15,17 +15,21 @@ internal enum class TaskAlertKind(val title: String) {
 
 internal data class AlertDisplay(val title: String, val detail: String)
 
-@Suppress("UNUSED_PARAMETER")
 internal fun formatAlertDisplay(
     kind: TaskAlertKind,
-    sessionId: String,
     summary: SessionSummary?,
-    eventTitle: String?,
+    event: TimelineEvent? = null,
 ): AlertDisplay {
-    val sessionName = summary?.title?.takeIf(String::isNotBlank)
-        ?: summary?.projectName?.takeIf(String::isNotBlank)
-        ?: "新对话"
-    return AlertDisplay(kind.title, "对话：$sessionName")
+    val conversation = approvalConversationName(summary)
+    if (kind == TaskAlertKind.COMPLETION) return AlertDisplay(kind.title, "对话：$conversation")
+    val details = event?.approvalDetails()
+    val prefix = when {
+        kind == TaskAlertKind.CHOICE -> "问题"
+        details?.command != null -> "命令"
+        details?.path != null -> "文件"
+        else -> "操作"
+    }
+    return AlertDisplay("${kind.title} · $conversation", "${prefix}：${details?.summary ?: "请求未提供操作详情"}")
 }
 
 internal data class AlertSession(val hostId: String, val sessionId: String)

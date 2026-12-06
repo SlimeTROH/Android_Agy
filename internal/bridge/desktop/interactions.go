@@ -20,6 +20,7 @@ type desktopInteractionTool struct {
 	ID            string          `json:"id,omitempty"`
 	Name          string          `json:"name,omitempty"`
 	Title         string          `json:"title,omitempty"`
+	Summary       string          `json:"toolSummary,omitempty"`
 	Args          json.RawMessage `json:"args,omitempty"`
 	ArgumentsJSON string          `json:"argumentsJson,omitempty"`
 }
@@ -33,6 +34,10 @@ type desktopCommand struct {
 	CommandLine          string `json:"commandLine"`
 	ProposedCommandLine  string `json:"proposedCommandLine"`
 	SubmittedCommandLine string `json:"submittedCommandLine"`
+	CWD                  string `json:"cwd"`
+	BypassSandbox        *bool  `json:"bypassSandbox"`
+	ToolSummary          string `json:"toolSummary"`
+	ActionDescription    string `json:"actionDescription"`
 }
 
 type desktopQuestionOption struct {
@@ -53,6 +58,7 @@ type desktopInteractionStep struct {
 	StepIndex    *int64                  `json:"stepIndex"`
 	ToolCall     *desktopInteractionTool `json:"toolCall"`
 	RunCommand   desktopCommand          `json:"runCommand"`
+	ToolSummary  string                  `json:"toolSummary"`
 	UserInput    *desktopUserInput       `json:"userInput"`
 	Metadata     struct {
 		CreatedAt                time.Time               `json:"createdAt"`
@@ -64,6 +70,7 @@ type desktopInteractionStep struct {
 	} `json:"metadata"`
 	RequestedInteraction *struct {
 		ActionDescription string `json:"actionDescription"`
+		ToolSummary       string `json:"toolSummary"`
 		Permission        *struct {
 			ActionDescription string                      `json:"actionDescription"`
 			Resource          *desktopInteractionResource `json:"resource"`
@@ -71,6 +78,8 @@ type desktopInteractionStep struct {
 		FilePermission *struct {
 			ActionDescription string `json:"actionDescription"`
 			AbsolutePathURI   string `json:"absolutePathUri"`
+			Path              string `json:"path"`
+			Target            string `json:"target"`
 		} `json:"filePermission"`
 		RunCommand  *desktopCommand `json:"runCommand"`
 		AskQuestion *struct {
@@ -233,22 +242,66 @@ type desktopApprovalOption struct {
 }
 
 type desktopInteraction struct {
-	Kind            string                      `json:"interactionKind"`
-	TrajectoryID    string                      `json:"trajectoryId"`
-	StepIndex       int64                       `json:"stepIndex"`
-	ToolCall        *desktopInteractionTool     `json:"toolCall,omitempty"`
-	Resource        *desktopInteractionResource `json:"resource,omitempty"`
-	AbsolutePathURI string                      `json:"absolutePathUri,omitempty"`
-	CommandLine     string                      `json:"commandLine,omitempty"`
-	Questions       []desktopQuestion           `json:"questions,omitempty"`
-	Options         []desktopApprovalOption     `json:"options,omitempty"`
-	command         desktopCommand
+	Kind              string                      `json:"interactionKind"`
+	TrajectoryID      string                      `json:"trajectoryId"`
+	StepIndex         int64                       `json:"stepIndex"`
+	ToolCall          *desktopInteractionTool     `json:"toolCall,omitempty"`
+	Resource          *desktopInteractionResource `json:"resource,omitempty"`
+	AbsolutePathURI   string                      `json:"absolutePathUri,omitempty"`
+	CommandLine       string                      `json:"commandLine,omitempty"`
+	CWD               string                      `json:"cwd,omitempty"`
+	BypassSandbox     *bool                       `json:"bypassSandbox,omitempty"`
+	Path              string                      `json:"path,omitempty"`
+	ActionDescription string                      `json:"actionDescription,omitempty"`
+	ToolSummary       string                      `json:"toolSummary,omitempty"`
+	Questions         []desktopQuestion           `json:"questions,omitempty"`
+	Options           []desktopApprovalOption     `json:"options,omitempty"`
+	command           desktopCommand
+}
+
+type desktopApprovalArgs struct {
+	CommandLine, Command, CWD, WorkingDirectory           string
+	Path, FilePath, AbsolutePath, AbsolutePathURI, Target string
+	ActionDescription, ToolSummary                        string
+	BypassSandbox                                         *bool
+}
+
+func (s desktopInteractionStep) approvalTool() (*desktopInteractionTool, desktopApprovalArgs) {
+	var tool desktopInteractionTool
+	var arguments desktopApprovalArgs
+	if s.ToolCall == nil && s.Metadata.ToolCall == nil {
+		return nil, arguments
+	}
+	for _, source := range []*desktopInteractionTool{s.Metadata.ToolCall, s.ToolCall} {
+		if source == nil {
+			continue
+		}
+		tool.ID = interactionText(source.ID, tool.ID)
+		tool.Name = interactionText(source.Name, tool.Name)
+		tool.Title = interactionText(source.Title, tool.Title)
+		tool.Summary = interactionText(source.Summary, tool.Summary)
+		for _, raw := range []json.RawMessage{json.RawMessage(source.ArgumentsJSON), source.Args} {
+			if len(raw) == 0 {
+				continue
+			}
+			var encoded string
+			if json.Unmarshal(raw, &encoded) == nil && json.Valid([]byte(encoded)) {
+				raw = json.RawMessage(encoded)
+			}
+			if json.Valid(raw) && string(raw) != "null" {
+				tool.Args = raw
+				_ = json.Unmarshal(raw, &arguments)
+			}
+		}
+	}
+	return &tool, arguments
 }
 
 func (s desktopInteractionStep) interaction(trajectoryID string) (desktopInteraction, string) {
 	source := s.Metadata.SourceTrajectoryStepInfo
+	tool, args := s.approvalTool()
 	interaction := desktopInteraction{TrajectoryID: interactionText(s.TrajectoryID, source.TrajectoryID, trajectoryID),
-		StepIndex: s.position, ToolCall: s.ToolCall}
+		StepIndex: s.position, ToolCall: tool}
 	if s.StepIndex != nil {
 		interaction.StepIndex = *s.StepIndex
 	} else if source.StepIndex != nil {
@@ -257,40 +310,47 @@ func (s desktopInteractionStep) interaction(trajectoryID string) (desktopInterac
 		// Protobuf JSON can omit a zero-valued source step index.
 		interaction.StepIndex = 0
 	}
-	if interaction.ToolCall == nil {
-		interaction.ToolCall = s.Metadata.ToolCall
-	}
-	if interaction.ToolCall != nil {
-		tool := *interaction.ToolCall
-		if len(tool.Args) == 0 && json.Valid([]byte(tool.ArgumentsJSON)) {
-			tool.Args = json.RawMessage(tool.ArgumentsJSON)
-		}
-		tool.ArgumentsJSON = ""
-		interaction.ToolCall = &tool
-	}
 	request := s.RequestedInteraction
-	title := request.ActionDescription
+	if request == nil {
+		return desktopInteraction{}, ""
+	}
+	var question string
+	interaction.ActionDescription = interactionText(request.ActionDescription, s.RunCommand.ActionDescription, args.ActionDescription)
+	interaction.CommandLine = interactionText(s.RunCommand.CommandLine, s.RunCommand.ProposedCommandLine, s.RunCommand.SubmittedCommandLine, args.CommandLine, args.Command)
+	interaction.CWD = interactionText(s.RunCommand.CWD, args.CWD, args.WorkingDirectory)
+	interaction.BypassSandbox = s.RunCommand.BypassSandbox
+	if interaction.BypassSandbox == nil {
+		interaction.BypassSandbox = args.BypassSandbox
+	}
+	interaction.ToolSummary = interactionText(request.ToolSummary, s.RunCommand.ToolSummary, s.ToolSummary, args.ToolSummary)
+	interaction.Path = interactionText(args.Path, args.FilePath, args.AbsolutePath, args.AbsolutePathURI)
 	switch {
 	case request.Permission != nil:
 		interaction.Kind = "permission"
 		interaction.Resource = request.Permission.Resource
-		interaction.CommandLine = interactionText(s.RunCommand.CommandLine, s.RunCommand.ProposedCommandLine)
-		title = interactionText(request.Permission.ActionDescription, title)
+		interaction.ActionDescription = interactionText(request.Permission.ActionDescription, interaction.ActionDescription)
 	case request.FilePermission != nil:
 		interaction.Kind = "file_permission"
 		interaction.AbsolutePathURI = request.FilePermission.AbsolutePathURI
-		title = interactionText(request.FilePermission.ActionDescription, title)
+		interaction.Path = interactionText(request.FilePermission.Path, request.FilePermission.Target, interaction.Path, args.Target)
+		interaction.ActionDescription = interactionText(request.FilePermission.ActionDescription, interaction.ActionDescription)
 	case request.RunCommand != nil:
 		interaction.Kind = "run_command"
 		native := request.RunCommand
-		interaction.CommandLine = interactionText(native.CommandLine, native.ProposedCommandLine, s.RunCommand.CommandLine, s.RunCommand.ProposedCommandLine)
+		interaction.CommandLine = interactionText(native.CommandLine, native.ProposedCommandLine, interaction.CommandLine, native.SubmittedCommandLine)
+		interaction.CWD = interactionText(native.CWD, interaction.CWD)
+		if native.BypassSandbox != nil {
+			interaction.BypassSandbox = native.BypassSandbox
+		}
+		interaction.ActionDescription = interactionText(native.ActionDescription, interaction.ActionDescription)
+		interaction.ToolSummary = interactionText(native.ToolSummary, interaction.ToolSummary)
 		interaction.command.ProposedCommandLine = interactionText(native.ProposedCommandLine, s.RunCommand.ProposedCommandLine, interaction.CommandLine)
 		interaction.command.SubmittedCommandLine = interactionText(native.SubmittedCommandLine, s.RunCommand.SubmittedCommandLine, interaction.CommandLine)
 	case request.AskQuestion != nil:
 		interaction.Kind = "ask_question"
 		interaction.Questions = request.AskQuestion.Questions
 		if len(interaction.Questions) > 0 {
-			title = interactionText(interaction.Questions[0].Question, title)
+			question = interaction.Questions[0].Question
 		}
 	default:
 		return desktopInteraction{}, ""
@@ -302,15 +362,30 @@ func (s desktopInteractionStep) interaction(trajectoryID string) (desktopInterac
 			{protocol.DecisionDeny, protocol.DecisionDeny, "拒绝"},
 		}
 	}
-	if interaction.ToolCall != nil {
-		title = interactionText(title, interaction.ToolCall.Title, interaction.ToolCall.Name)
+	var target, toolTitle, toolName string
+	if interaction.Resource != nil {
+		target = interaction.Resource.Target
 	}
-	return interaction, interactionText(title, "Antigravity 正在等待回复")
+	if target == "" {
+		interaction.Path = interactionText(interaction.Path, args.Target)
+	}
+	if tool != nil {
+		interaction.ToolSummary = interactionText(interaction.ToolSummary, tool.Summary)
+		toolTitle, toolName = tool.Title, tool.Name
+	}
+	const waitingTitle = "Antigravity 正在等待回复"
+	for _, title := range []string{question, interaction.ActionDescription, interaction.ToolSummary, interaction.CommandLine,
+		interaction.AbsolutePathURI, interaction.Path, target, args.Target, toolTitle, toolName} {
+		if trimmed := strings.TrimSpace(title); trimmed != "" && trimmed != waitingTitle {
+			return interaction, title
+		}
+	}
+	return interaction, waitingTitle
 }
 
 func interactionText(values ...string) string {
 	for _, value := range values {
-		if value != "" {
+		if strings.TrimSpace(value) != "" {
 			return value
 		}
 	}

@@ -51,6 +51,7 @@ import com.androidagy.app.data.repository.TaskAlertKind
 import com.androidagy.app.data.repository.alertKey
 import com.androidagy.app.data.repository.alertKind
 import com.androidagy.app.data.repository.formatAlertDisplay
+import com.androidagy.app.data.protocol.TimelineEvent
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -64,8 +65,8 @@ private data class BannerAlert(
     val pendingKey: PendingAlertKey? = null,
 )
 
-private fun RepositoryState.bannerDisplay(kind: TaskAlertKind, session: AlertSession, eventTitle: String?): AlertDisplay =
-    formatAlertDisplay(kind, session.sessionId, hostStates[session.hostId]?.sessions?.get(session.sessionId)?.summary, eventTitle)
+private fun RepositoryState.bannerDisplay(kind: TaskAlertKind, session: AlertSession, event: TimelineEvent? = null): AlertDisplay =
+    formatAlertDisplay(kind, hostStates[session.hostId]?.sessions?.get(session.sessionId)?.summary, event)
 
 @Composable
 internal fun TopAlertBanner(
@@ -102,7 +103,7 @@ internal fun TopAlertBanner(
                             alert = BannerAlert(
                                 kind = kind,
                                 session = key.session,
-                                display = repository.state.value.bannerDisplay(kind, key.session, approval.event.title),
+                                display = repository.state.value.bannerDisplay(kind, key.session, approval.event),
                                 arrivedAt = nextArrival(),
                                 pendingKey = key,
                             )
@@ -118,7 +119,7 @@ internal fun TopAlertBanner(
                 alert = BannerAlert(
                     kind = TaskAlertKind.COMPLETION,
                     session = session,
-                    display = repository.state.value.bannerDisplay(TaskAlertKind.COMPLETION, session, update.event.title),
+                    display = repository.state.value.bannerDisplay(TaskAlertKind.COMPLETION, session),
                     arrivedAt = nextArrival(),
                 )
                 visible = true
@@ -200,7 +201,8 @@ internal fun TopAlertBanner(
                             Text(shown.display.title, style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(shown.display.detail, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = if (shown.kind == TaskAlertKind.COMPLETION) 1 else 3, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

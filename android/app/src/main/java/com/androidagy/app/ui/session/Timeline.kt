@@ -1,8 +1,11 @@
 package com.androidagy.app.ui.session
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -45,6 +48,7 @@ import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.UsageDisplay
 import com.androidagy.app.data.protocol.Wire
 import com.androidagy.app.data.repository.cleanUserPrompt
+import com.androidagy.app.data.repository.approvalDetails
 import com.androidagy.app.data.repository.isUnconfirmedUserMessage
 import com.androidagy.app.ui.attachments.SentAttachment
 import kotlinx.serialization.json.JsonArray
@@ -143,9 +147,13 @@ internal fun TimelineEntry(
     onFile: (String) -> Unit,
     revealedLength: Int? = null,
     isStreaming: Boolean = false,
+    pendingPermission: TimelineEvent? = null,
+    canAct: Boolean = false,
+    onOpenPermission: (String) -> Unit = {},
+    onQuickPermissionDecision: (String, String) -> Unit = { _, _ -> },
 ) {
     when (event.type) {
-        Wire.USER_MESSAGE -> UserMessage(event)
+        Wire.USER_MESSAGE -> UserMessage(event, onFile)
         Wire.THOUGHT_DELTA -> {
             val rendered = event.visibleBodyText(revealedLength, isStreaming)
             ExpandableEntry(
@@ -156,7 +164,7 @@ internal fun TimelineEntry(
         Wire.TEXT_DELTA -> {
             val rendered = event.visibleBodyText(revealedLength, isStreaming)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Markdown(rendered)
+                Markdown(rendered, onFile)
                 if (!isStreaming) {
                     TimelineFileChips(event, onFile)
                     TokenStats(event)
@@ -172,7 +180,12 @@ internal fun TimelineEntry(
             if (patch != null) DiffPanel(patch, title = event.title)
             else if (event.bodyText().isNotBlank()) CodePanel(event.title ?: "Diff", event.bodyText())
         }
-        Wire.PERMISSION_REQUEST -> TimelineNote("工具审批请求", event, details = event.title)
+        Wire.PERMISSION_REQUEST -> if (pendingPermission != null) {
+            PendingPermissionCard(pendingPermission, canAct, onOpenPermission, onQuickPermissionDecision)
+        } else {
+            val details = remember(event) { event.approvalDetails() }
+            TimelineNote(if (details.isQuestion) "选择请求" else "工具审批请求", event, details = details.summary)
+        }
         Wire.PERMISSION_RESPONSE -> TimelineNote("审批 · ${event.decision.permissionLabel()}", event, details = event.approvalReason())
         Wire.STATUS_CHANGE -> if (event.isVisibleInTimeline()) TimelineNote(event.status.statusLabel(), event, details = event.title)
         Wire.USAGE_UPDATE -> Unit
@@ -191,7 +204,7 @@ internal fun TimelineEntry(
 }
 
 @Composable
-private fun UserMessage(event: TimelineEvent) {
+private fun UserMessage(event: TimelineEvent, onFile: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val attachments = remember(event.data) { event.attachments }
     val waiting = event.status == "pending" || event.status == "queued"
@@ -206,7 +219,7 @@ private fun UserMessage(event: TimelineEvent) {
                 if (text.isNotBlank()) SelectionContainer {
                     Text(text, style = MaterialTheme.typography.bodyLarge)
                 }
-                attachments.forEach { SentAttachment(it) }
+                attachments.forEach { SentAttachment(it, onFile) }
                 if (waiting) {
                     val tint = colors.onPrimaryContainer.copy(alpha = 0.72f)
                     Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -217,6 +230,41 @@ private fun UserMessage(event: TimelineEvent) {
                 } else if (event.status == "failed") {
                     Text("发送失败", Modifier.align(Alignment.End), color = colors.error, style = MaterialTheme.typography.labelSmall)
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PendingPermissionCard(
+    event: TimelineEvent,
+    canAct: Boolean,
+    onOpen: (String) -> Unit,
+    onDecision: (String, String) -> Unit,
+) {
+    val id = event.permissionId ?: return
+    val details = remember(event) { event.approvalDetails() }
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = { onOpen(id) },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = colors.tertiaryContainer,
+        contentColor = colors.onTertiaryContainer,
+        border = BorderStroke(1.dp, colors.tertiary.copy(alpha = 0.35f)),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(details.heading, style = MaterialTheme.typography.labelLarge)
+            Text(details.summary, style = MaterialTheme.typography.bodyMedium,
+                fontFamily = if (details.command != null || details.path != null) FontFamily.Monospace else FontFamily.Default,
+                maxLines = 4, overflow = TextOverflow.Ellipsis)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (!details.isQuestion) {
+                    TextButton(enabled = canAct && details.canAllowOnce, onClick = { onDecision(id, Wire.ALLOW_ONCE) }) { Text("允许一次") }
+                    TextButton(enabled = canAct && details.canDeny, onClick = { onDecision(id, Wire.DENY) }) { Text("拒绝") }
+                }
+                TextButton(onClick = { onOpen(id) }) { Text(if (details.isQuestion) "去选择" else "详情") }
             }
         }
     }
@@ -252,7 +300,8 @@ private fun ExpandableEntry(
     var expanded by rememberSaveable { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     Surface(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth()
+            .clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "展开") { expanded = !expanded },
         shape = RoundedCornerShape(12.dp),
         color = colors.surfaceContainerLow,
     ) {
@@ -261,7 +310,6 @@ private fun ExpandableEntry(
                 Modifier
                     .fillMaxWidth()
                     .heightIn(min = 38.dp)
-                    .clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "展开") { expanded = !expanded }
                     .padding(horizontal = 12.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -301,7 +349,11 @@ private fun TimelineNote(label: String, event: TimelineEvent, details: String? =
     val collapsible = detail != null && (error || detail.length > 180 || detail.count { it == '\n' } >= 3)
     var expanded by rememberSaveable(detail) { mutableStateOf(false) }
     Surface(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().then(
+            if (collapsible) Modifier.clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "展开详情") {
+                expanded = !expanded
+            } else Modifier
+        ),
         shape = RoundedCornerShape(10.dp),
         color = if (error) colors.errorContainer else colors.surfaceContainerLow,
         contentColor = foreground,

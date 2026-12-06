@@ -117,8 +117,12 @@ data class RepositoryState(
 ) {
     val activeHost: HostState? get() = activeHostId?.let(hostStates::get)
     val pendingApprovals: List<PendingApproval> get() = hostStates.flatMap { (hostId, host) ->
-        host.sessions.values.flatMap { session -> session.pending.map { PendingApproval(hostId, it) } }
+        host.sessions.values.filter { it.summary?.acceptsApprovals() == true }.flatMap { session ->
+            session.pending.filter { it.sessionId == session.summary?.id && it.type == Wire.PERMISSION_REQUEST && !it.permissionId.isNullOrBlank() }
+                .distinctBy(TimelineEvent::permissionId).map { PendingApproval(hostId, it) }
+        }
     }
+    val activePendingApprovals: List<PendingApproval> get() = pendingApprovals.filter { it.hostId == activeHostId }
 }
 
 data class PendingApproval(val hostId: String, val event: TimelineEvent)
@@ -312,7 +316,11 @@ class HostRepository(
         // A process restart loses the in-memory cursors. Recover approvals that
         // were already solicited on running sessions before this socket opened.
         for (summary in result.sessions) {
-            if (summary.status == Wire.RUNNING && link.warmed.add(summary.id)) {
+            if (!summary.acceptsApprovals()) {
+                link.warmed.remove(summary.id)
+            } else if (link.warmed.add(summary.id) ||
+                _state.value.hostStates[link.profile.hostId]?.sessions?.get(summary.id)?.pending?.isNotEmpty() == true
+            ) {
                 scope.launch {
                     attempt(link) {
                         try {
@@ -332,7 +340,8 @@ class HostRepository(
     private suspend fun loadSession(link: HostLink, sessionId: String, afterGap: Boolean): SessionDetail =
         link.sessionLoadLocks.computeIfAbsent(sessionId) { Mutex() }.withLock {
             link.socket.trackSession(sessionId)
-            val revision = _state.value.hostStates[link.profile.hostId]?.sessions?.get(sessionId)?.revision ?: 0L
+            val before = _state.value.hostStates[link.profile.hostId]?.sessions?.get(sessionId)
+            val revision = before?.revision ?: 0L
             updateSession(link, sessionId) { it.copy(loadingHistory = true) }
             try {
                 val detail = link.socket.request<SessionDetail>(Wire.SESSIONS_GET, sessionId,
@@ -348,16 +357,11 @@ class HostRepository(
                         current.timeline.filter(TimelineEvent::isUnconfirmedUserMessage))
                     val rebuilt = TimelineCoalescer.reduce(merged)
                     val summary = preferLatest(current.summary, detail.session)
-                    val responded = detail.history.filter { it.type == Wire.PERMISSION_RESPONSE }.map(TimelineEvent::permissionId).toSet()
-                    val pending = when {
-                        summary.status != Wire.RUNNING -> emptyList()
-                        afterGap -> rebuilt.pending
-                        else -> (rebuilt.pending + current.pending.filterNot { it.permissionId in responded })
-                            .distinctBy(TimelineEvent::permissionId)
-                    }
+                    val pending = current.pendingFromSnapshot(detail, summary, before)
+                    val timeline = pending.fold(rebuilt) { state, event -> TimelineCoalescer.append(state, event) }.timeline
                     val next = if (prefix.isEmpty()) cursor else current.nextBeforeIndex
                     current.withSummary(summary).copy(
-                        timeline = rebuilt.timeline, pending = pending, rawHistory = merged,
+                        timeline = timeline, pending = pending, rawHistory = merged,
                         historyVersion = current.historyVersion + 1L, nextBeforeIndex = next,
                         hasMoreHistory = next != null,
                         historyTruncated = if (prefix.isEmpty()) detail.historyTruncated else current.historyTruncated,
@@ -388,8 +392,9 @@ class HostRepository(
                     val raw = prependTimelineHistory(older.history, latest.rawHistory)
                     val merged = mergeTimelineHistory(raw, latest.recent, latest.revision, latest.revision, false,
                         latest.timeline.filter(TimelineEvent::isUnconfirmedUserMessage))
+                    val timeline = latest.pending.fold(TimelineCoalescer.reduce(merged), TimelineCoalescer::append).timeline
                     latest.copy(
-                        rawHistory = merged, timeline = TimelineCoalescer.reduce(merged).timeline,
+                        rawHistory = merged, timeline = timeline,
                         historyVersion = latest.historyVersion + 1L, nextBeforeIndex = next, hasMoreHistory = next != null,
                         historyTruncated = older.historyTruncated,
                     )
@@ -578,6 +583,7 @@ class HostRepository(
     }
 
     private suspend fun syncConnectedHost(link: HostLink) {
+        link.warmed.clear()
         attempt(link) { refresh(link) }
         attempt(link) { recoverGaps(link) }
         val active = activeSession ?: return

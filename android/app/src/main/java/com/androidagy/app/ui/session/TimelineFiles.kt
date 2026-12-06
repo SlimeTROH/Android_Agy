@@ -82,7 +82,7 @@ private fun JsonElement.asObject(): JsonObject? = when (this) {
     else -> null
 }
 
-private fun filePath(link: String): String? {
+internal fun filePath(link: String): String? {
     if (!link.startsWith("file:///", ignoreCase = true)) return null
     val uri = runCatching { URI(link) }.getOrNull() ?: return null
     val path = uri.path?.takeIf { it.isNotBlank() && '\u0000' !in it } ?: return null

@@ -239,6 +239,7 @@ data class SessionUpdate(
     val historyTruncated: Boolean = false,
     val hasMoreHistory: Boolean = false,
     val nextBeforeIndex: Int? = null,
+    val pendingPermissions: List<TimelineEvent>? = null,
 )
 @Serializable data class SessionsList(
     val sessions: List<SessionSummary>,

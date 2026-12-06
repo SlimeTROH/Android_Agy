@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.androidagy.app.data.protocol.AskQuestionAnswer
 import com.androidagy.app.data.protocol.TimelineEvent
+import com.androidagy.app.data.repository.approvalDetails
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -52,6 +53,7 @@ private fun TimelineEvent.questions(): List<Question> {
 @Composable
 internal fun AskQuestionSheet(
     event: TimelineEvent,
+    conversation: String,
     enabled: Boolean,
     error: String?,
     onDismiss: () -> Unit,
@@ -70,6 +72,8 @@ internal fun AskQuestionSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("AI 正在等待你的回答", style = MaterialTheme.typography.headlineSmall)
+            Text("对话：$conversation", style = MaterialTheme.typography.labelLarge)
+            if (questions.isEmpty()) Text(event.approvalDetails().summary, style = MaterialTheme.typography.titleMedium)
             questions.forEachIndexed { index, question ->
                 if (index > 0) HorizontalDivider()
                 Text(question.text, style = MaterialTheme.typography.titleMedium)

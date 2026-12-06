@@ -390,15 +390,25 @@ func sessionDetailWithPending(summary protocol.SessionSummary, history []protoco
 		remaining = protocol.MaxEncryptedPlaintextBytes - len(protocol.JSON(summary)) - overhead
 	}
 	var prompts []protocol.TimelineEvent
+	permissions := make([]protocol.TimelineEvent, 0)
+	hasSnapshot := pending != nil
 	reserve := 0
 	if len(history) > 0 {
 		reserve = overhead
 	}
 	for _, event := range pending {
+		isPermission := event.Type == protocol.EventPermissionRequest
 		event, encoded := boundedTimeline(event)
 		if cost := len(encoded) + 1; cost <= remaining-reserve {
-			prompts = append(prompts, event)
+			if isPermission && event.Type == protocol.EventPermissionRequest {
+				permissions = append(permissions, event)
+			} else {
+				prompts = append(prompts, event)
+				hasSnapshot = hasSnapshot && !isPermission
+			}
 			remaining -= cost
+		} else if isPermission {
+			hasSnapshot = false
 		}
 	}
 	start := len(history)
@@ -423,6 +433,20 @@ func sessionDetailWithPending(summary protocol.SessionSummary, history []protoco
 	}
 	slices.Reverse(page)
 	result := protocol.SessionDetail{Session: summary, History: append(page, prompts...)}
+	if hasSnapshot {
+		result.PendingPermissions = &permissions
+		// Keep live approvals in history for older Android clients when the
+		// compatibility copy fits alongside the authoritative snapshot.
+		for _, event := range permissions {
+			cost := len(protocol.JSON(event)) + 1
+			if cost <= remaining {
+				result.History = append(result.History, event)
+				remaining -= cost
+			}
+		}
+	} else {
+		result.History = append(result.History, permissions...)
+	}
 	if hasEarlier || start > 0 {
 		next := baseIndex + start
 		result.HistoryTruncated, result.HasMoreHistory, result.NextBeforeIndex = true, true, &next

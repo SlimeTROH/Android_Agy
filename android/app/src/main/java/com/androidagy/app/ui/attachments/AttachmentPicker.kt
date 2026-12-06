@@ -243,9 +243,11 @@ private fun Thumbnail(uri: Uri) {
 }
 
 @Composable
-internal fun SentAttachment(attachment: AttachmentRef) {
+internal fun SentAttachment(attachment: AttachmentRef, onFile: (String) -> Unit) {
     val image = attachment.kind == "image"
-    Surface(shape = RoundedCornerShape(9.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+    val path = attachment.localPath?.takeIf(String::isNotBlank)
+    val modifier = if (path != null) Modifier.clickable(onClickLabel = "下载或预览附件") { onFile(path) } else Modifier
+    Surface(modifier = modifier, shape = RoundedCornerShape(9.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -256,6 +258,7 @@ internal fun SentAttachment(attachment: AttachmentRef) {
                 Text(attachment.name, style = MaterialTheme.typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text("${if (image) "图片" else "文件"} · ${attachmentSize(attachment.size)}",
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (path != null) Text("下载 / 预览", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
             }
         }
     }

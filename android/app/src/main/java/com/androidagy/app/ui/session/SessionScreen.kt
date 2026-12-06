@@ -101,6 +101,8 @@ import com.androidagy.app.data.protocol.SessionSummary
 import com.androidagy.app.data.protocol.SessionUpdate
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.Wire
+import com.androidagy.app.data.repository.approvalConversationName
+import com.androidagy.app.data.repository.approvalDetails
 import com.androidagy.app.ui.attachments.AttachmentPicker
 import com.androidagy.app.ui.attachments.AttachmentPreviews
 import com.androidagy.app.ui.attachments.AttachmentUploader
@@ -125,6 +127,7 @@ fun SessionScreen(
     session: SessionSummary?,
     timeline: List<TimelineEvent>,
     pendingPermissions: List<TimelineEvent>,
+    requestedPermissionId: String?,
     connected: Boolean,
     silentReconnect: Boolean,
     busy: Boolean,
@@ -167,11 +170,25 @@ fun SessionScreen(
     val canConfigure = canAct && !loadingConfiguration
     val canChangeMode = canConfigure && (!running || session?.engine == Wire.DESKTOP)
     val visibleTimeline = remember(timeline) { timeline.filter { it.isVisibleInTimeline() } }
-    val pending = pendingPermissions.firstOrNull { !it.permissionId.isNullOrBlank() }
-    val isAskQuestion = (pending?.data as? JsonObject).string("interactionKind") == "ask_question"
+    val pendingById = remember(pendingPermissions) {
+        pendingPermissions.mapNotNull { event -> event.permissionId?.takeIf(String::isNotBlank)?.let { it to event } }.toMap()
+    }
+    val firstPending = pendingById.values.firstOrNull()
+    var selectedPermissionId by rememberSaveable(session?.id, requestedPermissionId) { mutableStateOf(requestedPermissionId) }
     var dismissedPermission by rememberSaveable(session?.id) { mutableStateOf<String?>(null) }
-    val approvalVisible = pending != null && pending.permissionId != dismissedPermission
+    val pending = selectedPermissionId?.let(pendingById::get)
+        ?: firstPending?.takeUnless { it.permissionId == dismissedPermission }
+    val approvalVisible = pending != null
     val colors = MaterialTheme.colorScheme
+
+    fun openPermission(id: String) {
+        if (id in pendingById) selectedPermissionId = id
+    }
+
+    fun dismissApproval() {
+        dismissedPermission = firstPending?.permissionId
+        selectedPermissionId = null
+    }
 
     fun openFile(path: String, browse: Boolean) {
         filePath = path
@@ -330,19 +347,19 @@ fun SessionScreen(
             if (error != null) {
                 SessionNotice(text = error, isError = true, action = onRetry)
             }
-            if (pending != null) {
+            if (firstPending != null) {
                 Surface(color = colors.tertiaryContainer, contentColor = colors.onTertiaryContainer) {
                     Row(
                         Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val pendingLabel = if (isAskQuestion) {
+                        val pendingLabel = if (firstPending.approvalDetails().isQuestion && pendingById.size == 1) {
                             "AI 正在等待你选择回复"
                         } else {
-                            "${pendingPermissions.size} 项工具调用待审批"
+                            "${pendingById.size} 项工具调用待审批"
                         }
                         Text(pendingLabel, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                        TextButton(onClick = { dismissedPermission = null }) { Text("处理") }
+                        TextButton(onClick = { firstPending.permissionId?.let(::openPermission) }) { Text("处理") }
                     }
                 }
             }
@@ -352,6 +369,12 @@ fun SessionScreen(
                     sourceTimeline = visibleTimeline,
                     running = running,
                     connected = connected,
+                    pendingPermissions = pendingById,
+                    canAct = canAct,
+                    onOpenPermission = ::openPermission,
+                    onQuickPermissionDecision = { id, decision ->
+                        if (canAct && id in pendingById) onPermissionDecision(id, decision, null, null)
+                    },
                     historyVersion = historyVersion,
                     historyTruncated = historyTruncated,
                     hasMoreHistory = hasMoreHistory,
@@ -383,23 +406,26 @@ fun SessionScreen(
 
     if (screenshotOpen) {
         HostScreenshotDialog(onCaptureScreenshot = onCaptureScreenshot, onDismiss = { screenshotOpen = false })
-    } else if (pending != null && approvalVisible) {
+    } else if (pending != null) {
         val permissionId = requireNotNull(pending.permissionId)
-        if (isAskQuestion) {
+        val conversation = approvalConversationName(session)
+        if (pending.approvalDetails().isQuestion) {
             AskQuestionSheet(
                 event = pending,
+                conversation = conversation,
                 enabled = canAct,
                 error = error,
-                onDismiss = { dismissedPermission = permissionId },
+                onDismiss = ::dismissApproval,
                 onSubmit = { answers -> onPermissionDecision(permissionId, Wire.ALLOW_ONCE, answers, null) },
                 onCancel = { onPermissionDecision(permissionId, Wire.DENY, null, null) },
             )
         } else {
             PermissionSheet(
                 event = pending,
+                conversation = conversation,
                 enabled = canAct,
                 error = error,
-                onDismiss = { dismissedPermission = permissionId },
+                onDismiss = ::dismissApproval,
                 onDecision = { decision, reason -> onPermissionDecision(permissionId, decision, null, reason) },
             )
         }
@@ -492,6 +518,10 @@ private fun TimelineList(
     sourceTimeline: List<TimelineEvent>,
     running: Boolean,
     connected: Boolean,
+    pendingPermissions: Map<String, TimelineEvent>,
+    canAct: Boolean,
+    onOpenPermission: (String) -> Unit,
+    onQuickPermissionDecision: (String, String) -> Unit,
     historyVersion: Long,
     historyTruncated: Boolean,
     hasMoreHistory: Boolean,
@@ -660,7 +690,10 @@ private fun TimelineList(
                     val streamable = event.type == Wire.TEXT_DELTA || event.type == Wire.THOUGHT_DELTA
                     val shown = if (streamable) (revealedLengths[key] ?: 0) else null
                     val isActivelyRevealing = shown != null && shown < event.bodyText().length
-                    TimelineEntry(event, onFile, shown, isActivelyRevealing)
+                    TimelineEntry(
+                        event, onFile, shown, isActivelyRevealing, event.permissionId?.let(pendingPermissions::get),
+                        canAct, onOpenPermission, onQuickPermissionDecision,
+                    )
                 }
             }
             item(key = "history-pagination-header") {
@@ -890,6 +923,7 @@ private fun PromptComposer(
 @Composable
 private fun PermissionSheet(
     event: TimelineEvent,
+    conversation: String,
     enabled: Boolean,
     error: String?,
     onDismiss: () -> Unit,
@@ -898,20 +932,16 @@ private fun PermissionSheet(
     val request = event.data as? JsonObject
     val interactionKind = request.string("interactionKind")
     val desktop = event.engine == Wire.DESKTOP
-    val resource = request?.get("resource") as? JsonObject
-    val target = resource.string("target")
-    val command = request.string("commandLine")
-    val path = request.string("absolutePathUri")
+    val details = remember(event) { event.approvalDetails() }
     var denyReason by rememberSaveable(event.permissionId) { mutableStateOf("") }
     val tool = request?.get("toolCall") as? JsonObject
     val options = request?.get("options") as? JsonArray
     val rawInput = tool?.get("rawInput")?.takeUnless { it == JsonNull }
-    val arguments = rawInput ?: tool?.get("args") ?: tool?.get("arguments")
     val diffBlocks = (tool?.get("content") as? JsonArray).orEmpty().mapNotNull { part ->
         val block = part as? JsonObject
         if (block.string("type") == "diff") readDiff(null, block) else null
     }
-    val supportsAllow = options == null || options.any { (it as? JsonObject).string("kind") == Wire.ALLOW_ONCE }
+    val supportsAllow = details.canAllowOnce
     val supportsSession = if (desktop) {
         options == null || options.any { (it as? JsonObject).string("kind") == Wire.ALLOW_SESSION }
     } else {
@@ -924,22 +954,20 @@ private fun PermissionSheet(
                 .padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            val heading = when (interactionKind) {
-                "file_permission" -> "文件访问权限"
-                "run_command" -> "运行命令审批"
-                else -> "工具调用审批"
+            Text(details.heading, style = MaterialTheme.typography.headlineSmall)
+            Text("对话：$conversation", style = MaterialTheme.typography.labelLarge)
+            details.description?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
+            details.action?.let { Text("操作：$it", style = MaterialTheme.typography.bodyMedium) }
+            details.command?.let { CodePanel("命令", it) }
+            details.cwd?.let { CodePanel("工作目录", it) }
+            if (details.bypassSandbox == true) {
+                Text("此命令请求绕过沙箱", color = MaterialTheme.colorScheme.error)
             }
-            Text(heading, style = MaterialTheme.typography.headlineSmall)
-            Text(
-                event.title?.takeIf(String::isNotBlank) ?: tool.string("title") ?: tool.string("name") ?: "工具调用",
-                style = MaterialTheme.typography.titleMedium,
-            )
-            resource.string("action")?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-            target?.let { CodePanel("访问目标", it) }
-            path?.let { CodePanel("文件路径", it) }
-            command?.let { CodePanel("命令", it) }
-            if (target == null && path == null && command == null) {
-                arguments?.let { CodePanel("参数", it.displayText()) }
+            details.path?.let { CodePanel("文件路径", it) }
+            details.target?.takeUnless { it == details.command || it == details.path }?.let { CodePanel("访问目标", it) }
+            if (details.command == null && details.path == null && details.target == null) {
+                if (details.summary != details.description) Text(details.summary, style = MaterialTheme.typography.bodyMedium)
+                details.arguments?.let { CodePanel("参数", it.displayText()) }
             }
             diffBlocks.forEach { DiffPanel(it) }
             if (error != null) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -971,7 +999,7 @@ private fun PermissionSheet(
             }
             OutlinedButton(
                 onClick = { onDecision(Wire.DENY, denyReason.takeIf(String::isNotBlank)) },
-                enabled = enabled,
+                enabled = enabled && details.canDeny,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("拒绝", color = if (enabled) MaterialTheme.colorScheme.error else Color.Unspecified) }
         }

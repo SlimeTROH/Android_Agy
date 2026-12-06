@@ -436,11 +436,12 @@ type SessionGet struct {
 }
 
 type SessionDetail struct {
-	Session          SessionSummary  `json:"session"`
-	History          []TimelineEvent `json:"history"`
-	HistoryTruncated bool            `json:"historyTruncated,omitempty"`
-	HasMoreHistory   bool            `json:"hasMoreHistory,omitempty"`
-	NextBeforeIndex  *int            `json:"nextBeforeIndex,omitempty"`
+	Session            SessionSummary   `json:"session"`
+	History            []TimelineEvent  `json:"history"`
+	PendingPermissions *[]TimelineEvent `json:"pendingPermissions,omitempty"`
+	HistoryTruncated   bool             `json:"historyTruncated,omitempty"`
+	HasMoreHistory     bool             `json:"hasMoreHistory,omitempty"`
+	NextBeforeIndex    *int             `json:"nextBeforeIndex,omitempty"`
 }
 
 type SessionsList struct {

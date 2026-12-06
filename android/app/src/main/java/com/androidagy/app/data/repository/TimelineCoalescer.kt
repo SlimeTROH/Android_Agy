@@ -210,9 +210,19 @@ object TimelineCoalescer {
         }
         val step = event.stepKey()
         if (step != null && items.any { it.stepKey() == step }) return state
-        if (event.type == Wire.PERMISSION_REQUEST && event.permissionId != null &&
-            state.pending.any { it.sessionId == event.sessionId && it.permissionId == event.permissionId }
-        ) return state
+        if (event.type == Wire.PERMISSION_REQUEST && event.permissionId != null) {
+            if (items.any { it.type == Wire.PERMISSION_RESPONSE && it.sessionId == event.sessionId && it.permissionId == event.permissionId }) {
+                return state
+            }
+            val index = items.indexOfLast { it.type == Wire.PERMISSION_REQUEST && it.sessionId == event.sessionId && it.permissionId == event.permissionId }
+            if (index >= 0) {
+                val updated = items.toMutableList().apply { this[index] = event }
+                // Replayed requests that already left the queue remain historical.
+                val pending = if (state.pending.any { it.sessionId == event.sessionId && it.permissionId == event.permissionId })
+                    reducePendingApprovals(state.pending, event) else state.pending
+                return state.copy(timeline = updated, pending = pending)
+            }
+        }
         val previous = items.lastOrNull()
         val timeline = when {
             previous != null && mergesText(previous, event) ->
@@ -225,14 +235,7 @@ object TimelineCoalescer {
             event.type == Wire.TOOL_CALL || event.type == Wire.TOOL_UPDATE -> updateTool(items, event)
             else -> items + event
         }
-        val pending = when {
-            event.type == Wire.PERMISSION_REQUEST && !event.permissionId.isNullOrBlank() ->
-                state.pending.filterNot { it.permissionId == event.permissionId } + event
-            event.type == Wire.PERMISSION_RESPONSE -> state.pending.filterNot { it.permissionId == event.permissionId }
-            event.type == Wire.DONE || event.type == Wire.STATUS_CHANGE && event.status == Wire.IDLE -> emptyList()
-            else -> state.pending
-        }
-        return TimelineState(timeline, pending)
+        return TimelineState(timeline, reducePendingApprovals(state.pending, event))
     }
 
     private fun mergesText(previous: TimelineEvent, next: TimelineEvent): Boolean =

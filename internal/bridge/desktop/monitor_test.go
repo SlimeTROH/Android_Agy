@@ -15,6 +15,49 @@ import (
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
+func TestMonitorApprovalDisappearanceAndIdleResolveOnlyActiveIDs(t *testing.T) {
+	client := New(t.TempDir())
+	const id = "approval-session"
+	const item = `{"status":"CORTEX_STEP_STATUS_WAITING","stepIndex":9,"requestedInteraction":{"permission":{"resource":{"action":"read","target":"workspace"}}}}`
+	var trajectory atomic.Value
+	trajectory.Store(`{"trajectory":{"trajectoryId":"fixture","steps":[` + item + "," + item + `]}}`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case conversationService + "ListConversations":
+			_, _ = io.WriteString(w, `{"conversations":[]}`)
+		case languageService + "GetCascadeTrajectory":
+			_, _ = io.WriteString(w, trajectory.Load().(string))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	writeHub(t, client, "hub_approval.json", server.URL, os.Getpid(), time.Now())
+	var events []protocol.TimelineEvent
+	m := monitor{client: client, emit: func(event protocol.TimelineEvent) { events = append(events, event) }}
+	watched := &watchedSession{}
+	poll := func() {
+		watched.lastInteractionPoll = time.Time{}
+		m.pollInteractions(t.Context(), id, watched)
+	}
+	poll()
+	poll()
+	trajectory.Store(`{"trajectory":{"trajectoryId":"fixture","steps":[]}}`)
+	poll()
+	poll()
+	if len(events) != 2 || events[0].Type != protocol.EventPermissionRequest ||
+		events[1].Type != protocol.EventPermissionResponse || events[0].PermissionID != events[1].PermissionID {
+		t.Fatalf("duplicate or stale approval events: %+v", events)
+	}
+	trajectory.Store(`{"trajectory":{"trajectoryId":"next","steps":[` + item + `]}}`)
+	poll()
+	m.clearInteractions(id, watched)
+	if len(events) != 4 || len(watched.interactionIDs) != 0 ||
+		events[3].Type != protocol.EventPermissionResponse || events[2].PermissionID != events[3].PermissionID {
+		t.Fatalf("idle cleanup left pending approvals: %+v", events)
+	}
+}
+
 func TestMonitorEmitsQueuedDesktopInputOnceThenReadsItsCompletedStep(t *testing.T) {
 	const id = "desktop-queued-input"
 	client := New(t.TempDir())

@@ -1,6 +1,7 @@
 package com.androidagy.app.data.repository
 
 import com.androidagy.app.data.protocol.SessionSummary
+import com.androidagy.app.data.protocol.SessionDetail
 import com.androidagy.app.data.protocol.SessionUsage
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.UsageMetrics
@@ -66,9 +67,41 @@ internal fun SessionState.withSummary(next: SessionSummary): SessionState {
     val newTurn = summary?.status != next.status || next.usage?.turnCount != summary?.usage?.turnCount
     return copy(
         summary = next,
-        pending = if (finished) emptyList() else pending,
+        pending = if (next.acceptsApprovals()) pending else emptyList(),
         liveUsage = if (finished || newTurn) null else liveUsage,
     )
+}
+
+internal fun SessionSummary.acceptsApprovals(): Boolean = status == Wire.RUNNING && !archived
+
+internal fun SessionState.pendingFromSnapshot(detail: SessionDetail, summary: SessionSummary, before: SessionState?): List<TimelineEvent> {
+    if (!summary.acceptsApprovals()) return emptyList()
+    val live = detail.pendingPermissions ?: TimelineCoalescer.reduce(
+        detail.history.filter { it.engine == summary.engine }
+    ).pending
+    val previouslyPending = before?.pending.orEmpty().mapNotNull(TimelineEvent::permissionId).toSet()
+    val stillPending = pending.mapNotNull(TimelineEvent::permissionId).toSet()
+    val answeredDuringLoad = previouslyPending - stillPending
+    val arrived = recent.takeLast((revision - (before?.revision ?: 0)).coerceIn(0L, recent.size.toLong()).toInt())
+    val approvals = live.filter { it.sessionId == summary.id && it.type == Wire.PERMISSION_REQUEST && !it.permissionId.isNullOrBlank() }
+        .filterNot { it.permissionId in answeredDuringLoad }.distinctBy(TimelineEvent::permissionId)
+    val liveIds = approvals.mapNotNull(TimelineEvent::permissionId).toSet()
+    return arrived.filterNot { it.type == Wire.PERMISSION_REQUEST &&
+        it.permissionId in previouslyPending && it.permissionId !in liveIds }
+        .fold(approvals, ::reducePendingApprovals)
+}
+
+internal fun reducePendingApprovals(pending: List<TimelineEvent>, event: TimelineEvent): List<TimelineEvent> {
+    val id = event.permissionId
+    return when {
+        event.type == Wire.PERMISSION_REQUEST && !id.isNullOrBlank() ->
+            pending.filterNot { it.sessionId == event.sessionId && it.permissionId == id } + event
+        event.type == Wire.PERMISSION_RESPONSE && !id.isNullOrBlank() ->
+            pending.filterNot { it.sessionId == event.sessionId && it.permissionId == id }
+        event.type == Wire.DONE || event.type == Wire.STATUS_CHANGE && event.status != null && event.status != Wire.RUNNING ->
+            pending.filterNot { it.sessionId == event.sessionId }
+        else -> pending
+    }
 }
 
 internal fun SessionState.applyTimelineEvent(event: TimelineEvent): SessionState {
@@ -97,7 +130,7 @@ internal fun SessionState.applyTimelineEvent(event: TimelineEvent): SessionState
         else -> existing
     }
     val phaseChanged = !stale && (updated.status != existing.status || event.type == Wire.DONE)
-    return copy(summary = updated, timeline = next.timeline, pending = next.pending,
+    return copy(summary = updated, timeline = next.timeline, pending = if (updated.acceptsApprovals()) next.pending else emptyList(),
         rawHistory = rawHistory + event,
         recent = (recent + event).takeLast(256), revision = revision + 1L,
         liveUsage = if (phaseChanged) null else liveUsage)

@@ -59,7 +59,7 @@ private const val NEW_TASK = "new"
 private const val NEW_TASK_ROUTE = "new/{hostId}?workspace={workspace}&projectId={projectId}&name={name}&cwd={cwd}"
 private const val SETTINGS = "settings"
 private const val DOWNLOADS = "downloads"
-private const val SESSION = "session/{hostId}/{sessionId}"
+private const val SESSION = "session/{hostId}/{sessionId}?permissionId={permissionId}"
 
 @Composable
 fun AgyNavigation(
@@ -126,8 +126,9 @@ fun AgyNavigation(
         scope.launch { attempt(key, failure, work) }
     }
 
-    fun openSession(hostId: String, sessionId: String) {
-        nav.navigate("session/${Uri.encode(hostId)}/${Uri.encode(sessionId)}") { launchSingleTop = true }
+    fun openSession(hostId: String, sessionId: String, permissionId: String? = null) {
+        val query = permissionId?.let { "?permissionId=${Uri.encode(it)}" }.orEmpty()
+        nav.navigate("session/${Uri.encode(hostId)}/${Uri.encode(sessionId)}$query") { launchSingleTop = true }
     }
 
     fun openDownloads() {
@@ -188,7 +189,8 @@ fun AgyNavigation(
                 val sessions = active?.sessions?.values.orEmpty().mapNotNull { it.summary }
                     .filter { it.status != "deleted" && !it.archived }
                     .sortedByDescending { it.updatedAt.orEmpty() }
-                val firstPending = state.pendingApprovals.firstOrNull()
+                val pendingApprovals = state.activePendingApprovals
+                val firstPending = pendingApprovals.firstOrNull()
                 DashboardScreen(
                     hosts = hosts,
                     selectedHostId = activeId,
@@ -197,7 +199,7 @@ fun AgyNavigation(
                     host = hostStatus,
                     sessions = sessions,
                     projects = active?.projects.orEmpty(),
-                    pendingCount = state.pendingApprovals.size,
+                    pendingCount = pendingApprovals.size,
                     downloadCount = downloads.count { it.isInProgress },
                     firstPendingSessionId = firstPending?.event?.sessionId,
                     refreshing = actions[DASHBOARD] == true,
@@ -222,7 +224,7 @@ fun AgyNavigation(
                         {
                             operation(DASHBOARD, "打开审批会话失败") {
                                 repository.selectHost(pending.hostId)
-                                openSession(pending.hostId, pending.event.sessionId)
+                                openSession(pending.hostId, pending.event.sessionId, pending.event.permissionId)
                             }
                         }
                     },
@@ -399,7 +401,11 @@ fun AgyNavigation(
             }
             composable(
                 SESSION,
-                arguments = listOf(navArgument("hostId") { type = NavType.StringType }, navArgument("sessionId") { type = NavType.StringType }),
+                arguments = listOf(
+                    navArgument("hostId") { type = NavType.StringType },
+                    navArgument("sessionId") { type = NavType.StringType },
+                    navArgument("permissionId") { type = NavType.StringType; nullable = true; defaultValue = null },
+                ),
             ) { sessionEntry ->
                 val hostId = requireNotNull(sessionEntry.arguments?.getString("hostId"))
                 val sessionId = requireNotNull(sessionEntry.arguments?.getString("sessionId"))
@@ -436,6 +442,7 @@ fun AgyNavigation(
                     session = session?.summary,
                     timeline = session?.timeline.orEmpty(),
                     pendingPermissions = session?.pending.orEmpty(),
+                    requestedPermissionId = sessionEntry.arguments?.getString("permissionId"),
                     connected = connected,
                     silentReconnect = host?.silentReconnect == true,
                     busy = actions[key] == true,

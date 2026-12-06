@@ -728,7 +728,7 @@ private fun PendingBanner(count: Int, onOpen: (() -> Unit)?) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp))
-            Text("$count 项工具调用等待审批", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+            Text("$count 项审批或选择待处理", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
             Icon(Icons.Rounded.ChevronRight, contentDescription = null, modifier = Modifier.size(18.dp))
         }
     }
