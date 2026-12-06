@@ -75,6 +75,17 @@ func TestTranscriptNormalizationAndHistory(t *testing.T) {
 	assertEventTypes(t, last, protocol.EventToolUpdate, protocol.EventError)
 }
 
+func TestTranscriptStepKeepsDistinctToolCalls(t *testing.T) {
+	events, err := transcriptEvents("desktop-session", []byte(`{"step_index":7,"type":"PLANNER_RESPONSE","tool_calls":[{"id":"first","name":"read_file"},{"id":"second","name":"read_file"}]}`))
+	if err != nil || len(events) != 2 {
+		t.Fatalf("tool calls = %+v, %v", events, err)
+	}
+	if events[0].ToolCallID != "first" || events[0].StepIndex == nil || *events[0].StepIndex != 7 ||
+		events[1].ToolCallID != "second" || events[1].StepIndex != nil {
+		t.Fatalf("same-step calls must remain distinct: %+v", events)
+	}
+}
+
 func TestMonitorIncrementalUpdatesAndRunStates(t *testing.T) {
 	client := New(t.TempDir())
 	var running atomic.Bool
@@ -130,6 +141,34 @@ func TestMonitorIncrementalUpdatesAndRunStates(t *testing.T) {
 	watcher.poll(ctx)
 	if len(events) != 7 || events[6].Type != protocol.EventUserMessage || events[6].Text != "after truncation" {
 		t.Fatalf("unexpected events after truncation: %+v", events)
+	}
+}
+
+func TestMonitorDoesNotReplayStepsAfterTranscriptReplacement(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transcript.jsonl")
+	prompt := `{"step_index":0,"type":"USER_INPUT","content":"hello"}` + "\n"
+	if err := os.WriteFile(path, []byte(prompt), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var events []protocol.TimelineEvent
+	watcher := monitor{emit: func(event protocol.TimelineEvent) { events = append(events, event) }}
+	watched := &watchedSession{path: path}
+	watcher.read(t.Context(), "session", watched)
+	assertEventTypes(t, events, protocol.EventUserMessage)
+
+	replacement := filepath.Join(dir, "replacement.jsonl")
+	reply := `{"step_index":1,"type":"PLANNER_RESPONSE","content":"reply"}` + "\n"
+	if err := os.WriteFile(replacement, []byte(prompt+reply), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	watcher.read(t.Context(), "session", watched)
+	assertEventTypes(t, events, protocol.EventUserMessage, protocol.EventTextDelta)
+	if events[1].Text != "reply" {
+		t.Fatalf("unexpected new event: %+v", events[1])
 	}
 }
 

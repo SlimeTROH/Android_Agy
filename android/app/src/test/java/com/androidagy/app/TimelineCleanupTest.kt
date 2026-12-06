@@ -64,6 +64,16 @@ class TimelineCleanupTest {
     }
 
     @Test
+    fun removesLegacyAttachmentPayloadFromWrappedAndImageOnlyPrompts() {
+        val tail = """AndroidAgy attachments (saved on this PC):
+            |{"attachments":[{"id":"image-1","name":"image.png"}]}""".trimMargin()
+
+        assertEquals("你好", "<USER_REQUEST>你好\n\n$tail\n</USER_REQUEST>".cleanUserPrompt())
+        assertEquals("", "<USER_REQUEST>\n$tail\n</USER_REQUEST>".cleanUserPrompt())
+        assertEquals("你好", "你好\n\n$tail".cleanUserPrompt())
+    }
+
+    @Test
     fun hidesUsageUpdatesAndUntitledStatusChanges() {
         assertFalse(event(Wire.USAGE_UPDATE, title = "Usage").isVisibleInTimeline())
         for (title in listOf(null, "", " \n ")) {

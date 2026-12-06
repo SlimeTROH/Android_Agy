@@ -85,6 +85,7 @@ import com.androidagy.app.data.repository.HostChoice
 import com.androidagy.app.data.repository.ProjectGroup
 import com.androidagy.app.data.repository.ProjectKey
 import com.androidagy.app.data.repository.SessionProjects
+import com.androidagy.app.ui.downloads.DownloadsButton
 import com.androidagy.app.ui.settings.HostSettingsBody
 import com.androidagy.app.ui.settings.ThemeChoice
 import java.time.Duration
@@ -108,6 +109,7 @@ fun DashboardScreen(
     sessions: List<SessionSummary>,
     projects: List<ProjectInfo>,
     pendingCount: Int,
+    downloadCount: Int,
     firstPendingSessionId: String?,
     refreshing: Boolean,
     error: String?,
@@ -119,6 +121,7 @@ fun DashboardScreen(
     onHostSelected: (String) -> Unit,
     onRemoveHost: (String) -> Unit,
     onPair: () -> Unit,
+    onDownloads: () -> Unit,
     onRefresh: () -> Unit,
     onSession: (String) -> Unit,
     onNewTask: (ProjectGroup?) -> Unit,
@@ -208,6 +211,7 @@ fun DashboardScreen(
                         }
                     },
                     actions = {
+                        DownloadsButton(onDownloads, downloadCount)
                         IconButton(onClick = {
                             searchOpen = !searchOpen
                             if (!searchOpen) search = ""
@@ -240,6 +244,7 @@ fun DashboardScreen(
                         }
                     },
                     actions = {
+                        DownloadsButton(onDownloads, downloadCount)
                         if (selected != null && online) {
                             IconButton(onClick = { onNewTask(null) }) {
                                 Icon(Icons.Rounded.Add, contentDescription = "新建对话")
@@ -251,6 +256,7 @@ fun DashboardScreen(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
                     title = { Text("主机与设置", style = MaterialTheme.typography.titleLarge) },
                     actions = {
+                        DownloadsButton(onDownloads, downloadCount)
                         IconButton(onClick = onPair) {
                             Icon(Icons.Rounded.QrCodeScanner, contentDescription = "扫码配对", tint = colors.primary)
                         }

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,7 +65,7 @@ func serveHistoryACP() error {
 			result["sessionId"] = routingFixtureSessionID
 			result["modes"] = map[string]any{
 				"currentModeId":  "default",
-				"availableModes": []map[string]string{{"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"}},
+				"availableModes": []map[string]string{{"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"}, {"id": "auto", "name": "Auto"}},
 			}
 		case "session/prompt":
 			result["stopReason"] = "end_turn"
@@ -132,8 +133,11 @@ func TestNativeDesktopSessionReadsAndSendsWithoutACP(t *testing.T) {
 			gets.Add(1)
 			_, _ = io.WriteString(w, `{"id":"native-followup","annotations":{"title":"Desktop task"}}`)
 		case testLanguageService + "SendUserCascadeMessage":
-			sends.Add(1)
-			assertDesktopPrompt(t, req, id, followup)
+			var policy string
+			if sends.Add(1) == 2 {
+				policy = "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"
+			}
+			assertDesktopPrompt(t, req, id, followup, policy)
 			_, _ = io.WriteString(w, `{}`)
 		default:
 			t.Errorf("unexpected Desktop request: %s", req.URL.Path)
@@ -141,16 +145,36 @@ func TestNativeDesktopSessionReadsAndSendsWithoutACP(t *testing.T) {
 		}
 	})
 	manager, started := newRoutingACPManager(t)
-	d := &daemon{desktop: client, acp: manager, workspaces: []protocol.WorkspaceInfo{{Path: home}}}
+	d := &daemon{desktop: client, acp: manager, pending: newEventQueue(io.Discard), workspaces: []protocol.WorkspaceInfo{{Path: home}}}
 	result, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsGet, SessionID: id})
+	wantModes := []string{"request-review", "default", "auto", "turbo"}
 	if detail, ok := result.(protocol.SessionDetail); err != nil || !ok || detail.Session.ID != id ||
-		detail.Session.Engine != protocol.EngineDesktop || countUserPrompt(detail.History, recorded) != 1 || gets.Load() == 0 {
+		detail.Session.Engine != protocol.EngineDesktop || detail.Session.Mode != "default" || !slices.Equal(detail.Session.AvailableModes, wantModes) ||
+		countUserPrompt(detail.History, recorded) != 1 || gets.Load() == 0 {
 		t.Fatalf("native session read = %+v, %v; Desktop gets=%d", result, err, gets.Load())
 	}
 	assertACPDidNotStart(t, started)
 	if _, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsSend, SessionID: id,
 		Data: protocol.JSON(protocol.SessionSend{Text: followup})}); err != nil || sends.Load() != 1 {
 		t.Fatalf("native session send = %v; Desktop sends=%d", err, sends.Load())
+	}
+	mode := "request-review"
+	result, err = d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsUpdate, SessionID: id,
+		Data: protocol.JSON(protocol.SessionUpdate{Mode: &mode})})
+	if updated, ok := result.(protocol.SessionSummary); err != nil || !ok || updated.Mode != mode ||
+		!slices.Equal(updated.AvailableModes, wantModes) {
+		t.Fatalf("native session mode update = %+v, %v", result, err)
+	}
+	if event, ok := d.pending.pop(); !ok || event.Method != protocol.MethodSessionStatus || event.SessionID != id {
+		t.Fatalf("Desktop mode update missing from catalog events: %+v", event)
+	}
+	if _, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsSend, SessionID: id,
+		Data: protocol.JSON(protocol.SessionSend{Text: followup})}); err != nil || sends.Load() != 2 {
+		t.Fatalf("native session send with changed mode = %v; Desktop sends=%d", err, sends.Load())
+	}
+	result, err = d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsGet, SessionID: id})
+	if detail, ok := result.(protocol.SessionDetail); err != nil || !ok || detail.Session.Mode != mode {
+		t.Fatalf("native session lost updated mode: %+v, %v", result, err)
 	}
 	assertACPDidNotStart(t, started)
 }

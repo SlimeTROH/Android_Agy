@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.androidagy.app.data.files.FileDownloadManager
 import com.androidagy.app.data.protocol.AttachmentRef
 import com.androidagy.app.data.protocol.CommandInfo
 import com.androidagy.app.data.protocol.FilesListResponse
@@ -93,6 +94,7 @@ import com.androidagy.app.ui.attachments.AttachmentPicker
 import com.androidagy.app.ui.attachments.AttachmentPreviews
 import com.androidagy.app.ui.attachments.AttachmentUploader
 import com.androidagy.app.ui.attachments.rememberAttachmentDraft
+import com.androidagy.app.ui.downloads.DownloadsButton
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -107,6 +109,7 @@ private enum class SessionSheet { CONTROLS, MODEL, USAGE, FILES, TRANSFER }
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionScreen(
+    hostId: String,
     session: SessionSummary?,
     timeline: List<TimelineEvent>,
     pendingPermissions: List<TimelineEvent>,
@@ -125,6 +128,8 @@ fun SessionScreen(
     onUpdateConfig: suspend (SessionUpdate) -> Unit,
     loadCommands: suspend () -> List<CommandInfo>,
     listFiles: suspend (String?) -> FilesListResponse,
+    downloadManager: FileDownloadManager,
+    onDownloads: () -> Unit,
     stageFile: suspend (String) -> AttachmentRef,
     downloadFile: suspend (AttachmentRef, File, (Long, Long?) -> Unit) -> Unit,
     modifier: Modifier = Modifier,
@@ -240,6 +245,7 @@ fun SessionScreen(
                         }
                     },
                     actions = {
+                        DownloadsButton(onDownloads)
                         if (session != null) {
                             IconButton(
                                 enabled = connected && !busy,
@@ -375,7 +381,14 @@ fun SessionScreen(
                 onDismiss = { sheet = null },
             )
             SessionSheet.TRANSFER -> filePath?.let { path ->
-                FileTransferSheet(path, stageFile, downloadFile) {
+                FileTransferSheet(
+                    hostId, session.id, path, downloadManager, stageFile, downloadFile,
+                    onDownloads = {
+                        sheet = null
+                        filePath = null
+                        onDownloads()
+                    },
+                ) {
                     sheet = if (fromBrowser) SessionSheet.FILES else null
                     filePath = null
                 }
@@ -661,8 +674,8 @@ private fun PromptComposer(
                     Box(
                         Modifier
                             .weight(1f)
-                            .heightIn(min = 38.dp, max = 132.dp)
-                            .padding(horizontal = 4.dp, vertical = 9.dp),
+                            .heightIn(min = 48.dp, max = 132.dp)
+                            .padding(horizontal = 4.dp, vertical = 12.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         if (draft.isEmpty()) {
@@ -694,7 +707,7 @@ private fun PromptComposer(
                             disabledContainerColor = colors.surfaceContainerHigh,
                             disabledContentColor = colors.onSurfaceVariant.copy(alpha = 0.5f),
                         ),
-                        modifier = Modifier.padding(bottom = 1.dp).size(36.dp),
+                        modifier = Modifier.padding(bottom = 6.dp).size(36.dp),
                     ) {
                         if (submitting || attachments.uploading) {
                             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.onPrimary)

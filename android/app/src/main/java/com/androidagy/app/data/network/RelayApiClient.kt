@@ -17,7 +17,13 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -174,15 +180,17 @@ class RelayApiClient internal constructor(
             .header("Authorization", "Bearer $deviceToken")
             .get()
             .build()
-        consumeResponse(request, client) { reply ->
-            if (!reply.isSuccessful) reply.readResponseText()
-            val body = reply.body ?: throw IOException("Relay 未返回附件内容")
-            val total = body.contentLength().takeIf { it >= 0 }
-            if (total != null && total > Wire.MAX_ATTACHMENT_BYTES) throw IOException(ATTACHMENT_SIZE_ERROR)
-
-            val destination = destFile.absoluteFile.toPath()
-            val partial = Files.createTempFile(destination.parent, ".download-", ".part")
-            try {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        val destination = destFile.absoluteFile.toPath()
+        val partial = Files.createTempFile(destination.parent, ".download-", ".part")
+        val workerDone = CompletableDeferred<Unit>()
+        try {
+            consumeResponse(request, client, onFinished = { workerDone.complete(Unit) }) { reply ->
+                if (!reply.isSuccessful) reply.readResponseText()
+                val body = reply.body ?: throw IOException("Relay 未返回附件内容")
+                val total = body.contentLength().takeIf { it >= 0 }
+                if (total != null && total > Wire.MAX_ATTACHMENT_BYTES) throw IOException(ATTACHMENT_SIZE_ERROR)
                 var received = 0L
                 var reported = 0L
                 onProgress(received, total)
@@ -190,6 +198,7 @@ class RelayApiClient internal constructor(
                     Files.newOutputStream(partial).use { output ->
                         val buffer = ByteArray(8192)
                         while (true) {
+                            context.ensureActive()
                             val count = input.read(buffer)
                             if (count == -1) break
                             received += count
@@ -204,10 +213,16 @@ class RelayApiClient internal constructor(
                 }
                 if (total != null && total != received) throw IOException("附件内容不完整，请重新下载")
                 if (received != reported) onProgress(received, total)
-                Files.move(partial, destination, StandardCopyOption.REPLACE_EXISTING)
-            } finally {
-                Files.deleteIfExists(partial)
             }
+            context.ensureActive()
+            Files.move(partial, destination, StandardCopyOption.REPLACE_EXISTING)
+        } catch (canceled: CancellationException) {
+            // The cancellation handler closes the HTTP call. Wait for its worker to close
+            // the file before removing the partial, including on filesystems that lock it.
+            withContext(NonCancellable) { workerDone.await() }
+            throw canceled
+        } finally {
+            Files.deleteIfExists(partial)
         }
     }
 
@@ -241,14 +256,23 @@ class RelayApiClient internal constructor(
         return text
     }
 
-    private suspend fun <T> consumeResponse(request: Request, transport: OkHttpClient, consume: (Response) -> T): T = suspendCancellableCoroutine { continuation ->
+    private suspend fun <T> consumeResponse(
+        request: Request,
+        transport: OkHttpClient,
+        onFinished: (() -> Unit)? = null,
+        consume: (Response) -> T,
+    ): T = suspendCancellableCoroutine { continuation ->
         val call = transport.newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+            override fun onFailure(call: Call, e: IOException) {
+                onFinished?.invoke()
+                continuation.resumeWithException(e)
+            }
 
             override fun onResponse(call: Call, response: Response) {
                 val body = runCatching { response.use(consume) }
+                onFinished?.invoke()
                 body.onSuccess { continuation.resume(it) }.onFailure { continuation.resumeWithException(it) }
             }
         })

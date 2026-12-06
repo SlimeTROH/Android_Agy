@@ -126,6 +126,21 @@ class ReplayAndTimelineTest {
         assertEquals(listOf(desktopHello, attached, reply), merged)
     }
 
+    @Test
+    fun desktopRewriteDoesNotAppendAnExistingStepOrARepeatedPromptAtTheSameTime() {
+        val prompt = desktopHello.copy(stepIndex = 0)
+        val reply = event(Wire.TEXT_DELTA, "收到").copy(engine = Wire.DESKTOP, stepIndex = 1)
+        val nextPrompt = prompt.copy(stepIndex = 2, timestamp = "2026-12-06T06:25:09Z")
+        val history = listOf(prompt, reply)
+        val rewrittenStep = prompt.copy(timestamp = "2026-12-06T06:25:07Z")
+        val repeatedReply = reply.copy(text = "duplicate")
+        val promptWithoutIndex = prompt.copy(stepIndex = null, text = "你好")
+        val recent = listOf(rewrittenStep, repeatedReply, promptWithoutIndex, nextPrompt)
+
+        assertEquals(history + nextPrompt, TimelineCoalescer.reduce(history + recent).timeline)
+        assertEquals(history + nextPrompt, mergeTimelineHistory(history, recent, 6L, 2L, false))
+    }
+
     private val desktopHello = event(
         Wire.USER_MESSAGE,
         "<USER_REQUEST>\n你好\n</USER_REQUEST>\n<ADDITIONAL_METADATA>Workspace: sample</ADDITIONAL_METADATA>",

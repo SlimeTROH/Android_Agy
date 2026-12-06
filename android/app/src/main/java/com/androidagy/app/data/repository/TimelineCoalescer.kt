@@ -13,28 +13,41 @@ private val userPromptMetadata = Regex(
     RegexOption.DOT_MATCHES_ALL,
 )
 private val mirroredPromptWindow = Duration.ofSeconds(15)
+private val legacyAttachmentTail = Regex(
+    """(?:^|(?:\r?\n){2})\s*AndroidAgy attachments \(saved on this PC\):\r?\n\s*\{.*\}\s*$""",
+    RegexOption.DOT_MATCHES_ALL,
+)
 
 internal fun String.cleanUserPrompt(): String {
     val open = "<USER_REQUEST>"
     val start = indexOf(open)
     val end = lastIndexOf("</USER_REQUEST>")
-    if (start >= 0 && end >= start + open.length) {
-        return substring(start + open.length, end).trim()
+    val prompt = if (start >= 0 && end >= start + open.length) {
+        substring(start + open.length, end)
+    } else {
+        replace(userPromptMetadata, "")
     }
-    return replace(userPromptMetadata, "").trim()
+    return prompt.replace(legacyAttachmentTail, "").trim()
 }
 
 private fun TimelineEvent.promptText(): String =
     (text?.takeIf(String::isNotEmpty) ?: (data as? JsonPrimitive)?.contentOrNull).orEmpty().cleanUserPrompt()
 
-private fun TimelineEvent.mirrorsUserMessage(other: TimelineEvent, allowUntimed: Boolean): Boolean {
-    if (sessionId != other.sessionId || engine == other.engine) return false
+private data class StepKey(val sessionId: String, val engine: String, val type: String, val index: Long)
+
+private fun TimelineEvent.stepKey(): StepKey? = stepIndex?.let { StepKey(sessionId, engine, type, it) }
+
+private fun TimelineEvent.duplicatesUserMessage(other: TimelineEvent, allowUntimedMirror: Boolean): Boolean {
+    if (sessionId != other.sessionId) return false
     val time = timestamp(timestamp)
     val otherTime = timestamp(other.timestamp)
-    if (time != null && otherTime != null) {
-        if (Duration.between(time, otherTime).abs() > mirroredPromptWindow) return false
-    } else if (!allowUntimed) return false
-    return promptText() == other.promptText() && attachments.map { it.id } == other.attachments.map { it.id }
+    val matchTime = when {
+        engine == other.engine -> time != null && time == otherTime
+        time == null || otherTime == null -> allowUntimedMirror
+        else -> Duration.between(time, otherTime).abs() <= mirroredPromptWindow
+    }
+    return matchTime && promptText() == other.promptText() &&
+        attachments.map { it.id } == other.attachments.map { it.id }
 }
 
 internal fun mergeTimelineHistory(
@@ -45,18 +58,20 @@ internal fun mergeTimelineHistory(
     afterGap: Boolean,
 ): List<TimelineEvent> {
     val known = history.toHashSet()
+    val steps = history.mapNotNull(TimelineEvent::stepKey).toHashSet()
     val newest = history.mapNotNull { timestamp(it.timestamp) }.maxOrNull()
     val historyPrompts = history.filter { it.type == Wire.USER_MESSAGE }
     val recentStart = revision - recent.size + 1L
     val tail = recent.filterIndexed { index, event ->
-        if (event in known) return@filterIndexed false
+        if (event in known || event.stepKey() in steps) return@filterIndexed false
         val time = timestamp(event.timestamp)
         val keep = when {
             history.isEmpty() && !afterGap -> true
             newest != null && time != null -> time > newest
             else -> recentStart + index > loadedRevision
         }
-        keep && (event.type != Wire.USER_MESSAGE || historyPrompts.none { event.mirrorsUserMessage(it, allowUntimed = false) })
+        keep && (event.type != Wire.USER_MESSAGE ||
+            historyPrompts.none { event.duplicatesUserMessage(it, allowUntimedMirror = false) })
     }
     return history + tail
 }
@@ -72,9 +87,11 @@ object TimelineCoalescer {
     fun append(state: TimelineState, event: TimelineEvent): TimelineState {
         if (event.type == Wire.USAGE_UPDATE) return state
         val items = state.timeline
+        val step = event.stepKey()
+        if (step != null && items.any { it.stepKey() == step }) return state
         if (event.type == Wire.USER_MESSAGE) {
             val lastPrompt = items.lastOrNull { it.type == Wire.USER_MESSAGE && it.sessionId == event.sessionId }
-            if (lastPrompt?.mirrorsUserMessage(event, allowUntimed = true) == true) return state
+            if (lastPrompt?.duplicatesUserMessage(event, allowUntimedMirror = true) == true) return state
         }
         val previous = items.lastOrNull()
         val timeline = when {

@@ -4,15 +4,19 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/androidagy/androidagy/internal/attachment"
 	"github.com/androidagy/androidagy/internal/bridge/engineprompt"
 	"github.com/androidagy/androidagy/internal/bridge/usage"
 	"github.com/androidagy/androidagy/pkg/protocol"
@@ -38,6 +42,10 @@ type transcriptStep struct {
 		Name string          `json:"name"`
 		Args json.RawMessage `json:"args"`
 	} `json:"tool_calls"`
+	Media []struct {
+		MimeType string `json:"mime_type"`
+		URI      string `json:"uri"`
+	} `json:"media"`
 	Diff json.RawMessage `json:"diff"`
 }
 
@@ -86,7 +94,8 @@ func (step transcriptStep) events(id string) []protocol.TimelineEvent {
 	}
 	switch step.Type {
 	case "USER_INPUT":
-		events = append(events, engineprompt.RestoreAttachments(makeTextEvent(protocol.EventUserMessage, step.Content)))
+		event := engineprompt.RestoreAttachments(makeTextEvent(protocol.EventUserMessage, step.Content))
+		events = append(events, step.withUserMedia(event))
 	case "PLANNER_RESPONSE":
 		if len(step.Content) > 0 && !bytes.Equal(step.Content, []byte("null")) {
 			events = append(events, makeTextEvent(protocol.EventTextDelta, step.Content))
@@ -150,7 +159,54 @@ func (step transcriptStep) events(id string) []protocol.TimelineEvent {
 			}
 		}
 	}
+	if step.Index != nil && len(events) > 1 {
+		// One planner step can issue several tool calls. Keep its index on one
+		// event of each type so clients won't mistake the other calls for replays.
+		indexedTypes := make(map[protocol.EventType]bool)
+		for i := range events {
+			if indexedTypes[events[i].Type] {
+				events[i].StepIndex = nil
+			}
+			indexedTypes[events[i].Type] = true
+		}
+	}
 	return events
+}
+
+func (step transcriptStep) withUserMedia(event protocol.TimelineEvent) protocol.TimelineEvent {
+	if len(step.Media) == 0 {
+		return event
+	}
+	var data protocol.UserMessageData
+	_ = json.Unmarshal(event.Data, &data)
+	legacy := len(data.Attachments)
+	for _, media := range step.Media {
+		if media.MimeType == "" || media.URI == "" {
+			continue
+		}
+		kind := protocol.AttachmentFile
+		name := "attachment"
+		if strings.HasPrefix(strings.ToLower(media.MimeType), "image/") {
+			kind, name = protocol.AttachmentImage, "image"
+		}
+		// A URI is presentation metadata, never a Bridge file or download source.
+		if parsed, err := url.Parse(media.URI); err == nil && parsed.Path != "" && !strings.EqualFold(parsed.Scheme, "data") {
+			name = attachment.Filename(parsed.Path)
+		}
+		if slices.ContainsFunc(data.Attachments[:legacy], func(ref protocol.AttachmentRef) bool {
+			return ref.MimeType == media.MimeType && ref.Name == name
+		}) {
+			continue
+		}
+		data.Attachments = append(data.Attachments, protocol.AttachmentRef{
+			ID:   fmt.Sprintf("desktop-media-%x", sha256.Sum256([]byte(media.URI))),
+			Name: name, MimeType: media.MimeType, Kind: kind,
+		})
+	}
+	if len(data.Attachments) > legacy {
+		event.Data = protocol.JSON(data)
+	}
+	return event
 }
 
 func editDiff(call protocol.TimelineEvent, args json.RawMessage) (protocol.TimelineEvent, bool) {

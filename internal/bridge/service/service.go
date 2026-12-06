@@ -56,6 +56,7 @@ type daemon struct {
 	attachments    *attachmentDownloader
 	errors         io.Writer
 	desktopCatalog sync.Map
+	desktopModes   sync.Map
 	turns          turnOwnership
 }
 

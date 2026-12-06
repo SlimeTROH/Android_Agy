@@ -31,20 +31,30 @@ func RestoreAttachments(event protocol.TimelineEvent) protocol.TimelineEvent {
 	if event.Type != protocol.EventUserMessage {
 		return event
 	}
-	index := strings.LastIndex(event.Text, attachmentMarker)
+	text := event.Text
+	index := strings.LastIndex(text, attachmentMarker)
 	if index < 0 {
 		return event
 	}
-	message := event.Text[:index]
+	var prefix, suffix string
+	const openRequest, closeRequest = "<USER_REQUEST>", "</USER_REQUEST>"
+	if start, end := strings.Index(text, openRequest), strings.LastIndex(text, closeRequest); start >= 0 && index >= start+len(openRequest) && index < end {
+		start += len(openRequest)
+		prefix, text, suffix = text[:start], text[start:end], text[end:]
+		index -= start
+	}
+	message := text[:index]
 	if index != 0 {
-		var separated bool
-		message, separated = strings.CutSuffix(message, attachmentSeparator)
-		if !separated {
+		if body, separated := strings.CutSuffix(message, attachmentSeparator); separated {
+			message = body
+		} else if prefix != "" && strings.TrimSpace(message) == "" {
+			message = ""
+		} else {
 			return event
 		}
 	}
 	var data protocol.UserMessageData
-	if err := json.Unmarshal([]byte(event.Text[index+len(attachmentMarker):]), &data); err != nil || len(data.Attachments) == 0 {
+	if err := json.Unmarshal([]byte(text[index+len(attachmentMarker):]), &data); err != nil || len(data.Attachments) == 0 {
 		return event
 	}
 	for _, attachment := range data.Attachments {
@@ -53,7 +63,7 @@ func RestoreAttachments(event protocol.TimelineEvent) protocol.TimelineEvent {
 			return event
 		}
 	}
-	event.Text = message
+	event.Text = prefix + message + suffix
 	event.Data = protocol.JSON(data)
 	return event
 }

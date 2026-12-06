@@ -2,6 +2,8 @@ package com.androidagy.app
 
 import android.app.Application
 import androidx.core.content.edit
+import com.androidagy.app.data.files.DownloadTaskStatus
+import com.androidagy.app.data.files.FileDownloadManager
 import com.androidagy.app.data.repository.HostRepository
 import com.androidagy.app.service.AgyMonitorService
 import com.androidagy.app.ui.settings.ThemeChoice
@@ -10,6 +12,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 data class AppSettings(
     val backgroundEnabled: Boolean = false,
@@ -26,6 +31,8 @@ class AgyApplication : Application() {
     val notificationPermission = currentNotificationPermission.asStateFlow()
     lateinit var repository: HostRepository
         private set
+    lateinit var downloadManager: FileDownloadManager
+        private set
 
     private var interactive = false
     private var foregroundMonitor = false
@@ -39,6 +46,11 @@ class AgyApplication : Application() {
                 ?: ThemeChoice.System,
         )
         repository = HostRepository(this, scope)
+        downloadManager = FileDownloadManager(this)
+        scope.launch {
+            downloadManager.tasks.map { tasks -> tasks.any { it.status == DownloadTaskStatus.STAGING } }
+                .distinctUntilChanged().collect { reconcileConnections() }
+        }
         refreshNotificationPermission()
         reconcileConnections()
     }
@@ -68,6 +80,7 @@ class AgyApplication : Application() {
     }
 
     private fun reconcileConnections() {
-        repository.setMonitoringEnabled(interactive || foregroundMonitor)
+        val staging = downloadManager.tasks.value.any { it.status == DownloadTaskStatus.STAGING }
+        repository.setMonitoringEnabled(interactive || foregroundMonitor || staging)
     }
 }

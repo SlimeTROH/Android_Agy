@@ -63,10 +63,12 @@ internal fun effortLabel(effort: String): String = when (effort.lowercase()) {
 }
 
 internal fun modeLabel(mode: String): String = when (mode) {
-    "default" -> "交互"
-    "plan" -> "规划"
-    "accept-edits" -> "接受编辑"
-    "auto" -> "自动"
+    "request-review" -> "Request Review"
+    "default" -> "Default"
+    "auto" -> "Auto"
+    "turbo" -> "Turbo"
+    "accept-edits" -> "自动接受编辑"
+    "plan" -> "规划 (Plan)"
     else -> mode
 }
 
@@ -88,7 +90,7 @@ internal fun SessionControlsSheet(
         ?: session.model?.takeIf(String::isNotBlank)
         ?: "默认模型"
     val efforts = session.availableEfforts.orEmpty().distinct()
-    val modes = (session.availableModes ?: listOf("default", "accept-edits", "auto", "plan")).distinct()
+    val modes = (session.availableModes ?: listOf("request-review", "default", "auto", "turbo")).distinct()
     val isAutoApproval = session.approvalPolicy == Wire.AUTO
 
     ModalBottomSheet(onDismissRequest = { if (!busy) onDismiss() }) {

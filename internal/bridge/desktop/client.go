@@ -108,7 +108,7 @@ func (c conversation) summary() protocol.SessionSummary {
 	return protocol.SessionSummary{
 		ID: c.ID, Engine: protocol.EngineDesktop, Title: title,
 		ProjectID: projectID, Archived: archived, Status: status,
-		CreatedAt: c.Metadata.CreateTime, UpdatedAt: c.State.UpdateTime,
+		CreatedAt: c.Metadata.CreateTime, UpdatedAt: c.State.UpdateTime, AvailableModes: AvailableModes(),
 	}
 }
 
@@ -300,11 +300,46 @@ func (c *Client) Send(ctx context.Context, id, text string) error {
 
 // SendWithAttachments delivers saved paths and bounded inline images to Desktop.
 func (c *Client) SendWithAttachments(ctx context.Context, id, text string, attachments []protocol.AttachmentRef) error {
+	return c.SendWithAttachmentsAndMode(ctx, id, text, attachments, "")
+}
+
+// AvailableModes lists Desktop's supported per-turn execution choices.
+func AvailableModes() []string {
+	return []string{"request-review", "default", "auto", "turbo"}
+}
+
+// SupportsMode reports whether Desktop can handle the requested execution mode.
+func SupportsMode(mode string) bool {
+	_, supported := autoExecutionPolicy(mode)
+	return supported
+}
+
+func autoExecutionPolicy(mode string) (string, bool) {
+	switch mode {
+	case "", "default":
+		return "", true
+	case "request-review":
+		return "CASCADE_COMMANDS_AUTO_EXECUTION_OFF", true
+	case "auto":
+		return "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO", true
+	case "turbo":
+		return "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER", true
+	default:
+		return "", false
+	}
+}
+
+// SendWithAttachmentsAndMode delivers a message with the selected Desktop execution policy.
+func (c *Client) SendWithAttachmentsAndMode(ctx context.Context, id, text string, attachments []protocol.AttachmentRef, mode string) error {
 	if err := validateID(id); err != nil {
 		return err
 	}
 	if strings.TrimSpace(text) == "" && len(attachments) == 0 {
 		return fmt.Errorf("%w: message text or an attachment is required", ErrInvalidInput)
+	}
+	policy, supported := autoExecutionPolicy(mode)
+	if !supported {
+		return fmt.Errorf("%w: unknown Desktop mode %q", ErrInvalidInput, mode)
 	}
 	type item struct {
 		Text string `json:"text"`
@@ -314,23 +349,46 @@ func (c *Client) SendWithAttachments(ctx context.Context, id, text string, attac
 		InlineData  []byte `json:"inlineData"`
 		DisplayName string `json:"displayName"`
 	}
+	type cascadeConfig struct {
+		PlannerConfig struct {
+			ToolConfig struct {
+				RunCommand struct {
+					AutoCommandConfig struct {
+						AutoExecutionPolicy string `json:"autoExecutionPolicy"`
+					} `json:"autoCommandConfig"`
+				} `json:"runCommand"`
+			} `json:"toolConfig"`
+		} `json:"plannerConfig"`
+	}
 	var media []mediaItem
+	var nonInline []protocol.AttachmentRef
 	var mediaBudget int64 = protocol.MaxAttachmentBytes
 	for _, attachment := range attachments {
 		image, err := engineprompt.InlineImage(attachment, mediaBudget)
 		if err != nil {
 			return err
 		}
-		if len(image) != 0 {
-			media = append(media, mediaItem{MimeType: attachment.MimeType, InlineData: image, DisplayName: attachment.Name})
-			mediaBudget -= int64(len(image))
+		if len(image) == 0 {
+			nonInline = append(nonInline, attachment)
+			continue
 		}
+		media = append(media, mediaItem{MimeType: attachment.MimeType, InlineData: image, DisplayName: attachment.Name})
+		mediaBudget -= int64(len(image))
+	}
+	if len(nonInline) == 0 && strings.TrimSpace(text) == "" {
+		text = ""
+	}
+	var config *cascadeConfig
+	if policy != "" {
+		config = new(cascadeConfig)
+		config.PlannerConfig.ToolConfig.RunCommand.AutoCommandConfig.AutoExecutionPolicy = policy
 	}
 	request := struct {
-		ID    string      `json:"cascadeId"`
-		Items []item      `json:"items"`
-		Media []mediaItem `json:"media,omitempty"`
-	}{id, []item{{Text: engineprompt.WithAttachments(text, attachments)}}, media}
+		ID     string         `json:"cascadeId"`
+		Items  []item         `json:"items"`
+		Media  []mediaItem    `json:"media,omitempty"`
+		Config *cascadeConfig `json:"cascadeConfig,omitempty"`
+	}{id, []item{{Text: engineprompt.WithAttachments(text, nonInline)}}, media, config}
 	return c.rpc(ctx, languageService, "SendUserCascadeMessage", request, nil, false)
 }
 

@@ -25,6 +25,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.androidagy.app.AppSettings
 import com.androidagy.app.SessionLink
+import com.androidagy.app.data.files.FileDownloadManager
 import com.androidagy.app.data.network.SocketState
 import com.androidagy.app.data.protocol.HostStatus
 import com.androidagy.app.data.protocol.ModelInfo
@@ -37,6 +38,8 @@ import com.androidagy.app.data.repository.SessionProjects
 import com.androidagy.app.data.repository.toHostChoice
 import com.androidagy.app.ui.dashboard.DashboardScreen
 import com.androidagy.app.ui.dashboard.NewTaskScreen
+import com.androidagy.app.ui.downloads.DownloadsScreen
+import com.androidagy.app.ui.downloads.isInProgress
 import com.androidagy.app.ui.pair.PairScreen
 import com.androidagy.app.ui.session.SessionScreen
 import com.androidagy.app.ui.settings.SettingsScreen
@@ -49,11 +52,13 @@ private const val PAIR = "pair"
 private const val NEW_TASK = "new"
 private const val NEW_TASK_ROUTE = "new/{hostId}?workspace={workspace}&projectId={projectId}&name={name}&cwd={cwd}"
 private const val SETTINGS = "settings"
+private const val DOWNLOADS = "downloads"
 private const val SESSION = "session/{hostId}/{sessionId}"
 
 @Composable
 fun AgyNavigation(
     repository: HostRepository,
+    downloadManager: FileDownloadManager,
     settings: AppSettings,
     sessionLink: SessionLink?,
     consumeSessionLink: () -> Unit,
@@ -64,6 +69,7 @@ fun AgyNavigation(
     onTheme: (ThemeChoice) -> Unit,
 ) {
     val state by repository.state.collectAsStateWithLifecycle()
+    val downloads by downloadManager.tasks.collectAsStateWithLifecycle()
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val scope = rememberCoroutineScope()
@@ -95,6 +101,10 @@ fun AgyNavigation(
 
     fun openSession(hostId: String, sessionId: String) {
         nav.navigate("session/${Uri.encode(hostId)}/${Uri.encode(sessionId)}") { launchSingleTop = true }
+    }
+
+    fun openDownloads() {
+        nav.navigate(DOWNLOADS) { launchSingleTop = true }
     }
 
     fun openNewTask(hostId: String, group: ProjectGroup?) {
@@ -160,6 +170,7 @@ fun AgyNavigation(
                     sessions = sessions,
                     projects = active?.projects.orEmpty(),
                     pendingCount = state.pendingApprovals.size,
+                    downloadCount = downloads.count { it.isInProgress },
                     firstPendingSessionId = firstPending?.event?.sessionId,
                     refreshing = actions[DASHBOARD] == true,
                     error = errors[DASHBOARD] ?: active?.error,
@@ -177,6 +188,7 @@ fun AgyNavigation(
                         diagnosticMessage = null
                     } },
                     onPair = { nav.navigate(PAIR) },
+                    onDownloads = ::openDownloads,
                     onRefresh = { activeId?.let { id -> operation(DASHBOARD, "刷新会话失败") { repository.refresh(id) } } },
                     onSession = { id -> activeId?.let { openSession(it, id) } },
                     onOpenPending = firstPending?.let { pending ->
@@ -216,6 +228,17 @@ fun AgyNavigation(
                     },
                     loadQuota = activeId?.let { id -> { repository.desktopQuota(id) } },
                 )
+            }
+            composable(DOWNLOADS) {
+                DownloadsScreen(downloadManager, onBack = { nav.popBackStack() }) { task ->
+                    downloadManager.retry(
+                        task.id,
+                        stageFile = { path -> repository.stageFile(task.hostId, task.sessionId, path) },
+                        downloadFile = { attachment, file, progress ->
+                            repository.downloadClientAttachment(task.hostId, attachment, file, progress)
+                        },
+                    )
+                }
             }
             composable(PAIR) {
                 PairScreen(
@@ -383,6 +406,7 @@ fun AgyNavigation(
                     onDispose { repository.setActiveSession(null, null) }
                 }
                 SessionScreen(
+                    hostId = hostId,
                     session = session?.summary,
                     timeline = session?.timeline.orEmpty(),
                     pendingPermissions = session?.pending.orEmpty(),
@@ -405,6 +429,8 @@ fun AgyNavigation(
                     onUpdateConfig = { changes -> repository.updateSession(hostId, sessionId, changes) },
                     loadCommands = { repository.listCommands(hostId, sessionId) },
                     listFiles = { path -> repository.listFiles(hostId, sessionId, path) },
+                    downloadManager = downloadManager,
+                    onDownloads = ::openDownloads,
                     stageFile = { path -> repository.stageFile(hostId, sessionId, path) },
                     downloadFile = { attachment, file, progress -> repository.downloadClientAttachment(hostId, attachment, file, progress) },
                 )

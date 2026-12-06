@@ -74,7 +74,7 @@ internal fun SessionState.withSummary(next: SessionSummary): SessionState {
 internal fun SessionState.applyTimelineEvent(event: TimelineEvent): SessionState {
     val existing = summary ?: SessionSummary(event.sessionId, event.engine, Wire.IDLE)
     val stale = olderThan(event.timestamp, existing.updatedAt)
-    val configured = existing.availableModels != null || existing.availableModes != null
+    val configured = existing.availableModels != null || existing.availableEfforts != null
     val observedModel = event.model?.takeIf { !configured && event.engine == Wire.DESKTOP && it.isNotBlank() } ?: existing.model
     val observedName = event.modelName.takeUnless { configured } ?: existing.modelName.takeIf { observedModel == existing.model }
     if (event.type == Wire.USAGE_UPDATE) {

@@ -74,8 +74,13 @@ private data class TaskOption(
     val projectId: String? = null,
 )
 
-private val modeOptions = listOf(TaskOption("", "主机默认")) +
-    listOf("default", "plan", "accept-edits", "auto").map { TaskOption(it, modeLabel(it), it) }
+private val modeOptions = listOf(
+    TaskOption("", "随桌面默认"),
+    TaskOption("request-review", modeLabel("request-review"), "每次命令均需审批"),
+    TaskOption("default", modeLabel("default"), "敏感操作前询问"),
+    TaskOption("auto", modeLabel("auto"), "自动判断命令是否执行"),
+    TaskOption("turbo", modeLabel("turbo"), "无限制自动执行所有命令"),
+)
 
 private val effortOptions = listOf(
     TaskOption("", "随模型默认"),
@@ -124,7 +129,7 @@ fun NewTaskScreen(
 
     val workspaceOptions = remember(workspaces, projects, initialWorkspace, initialProjectName, initialCwd, initialProjectId) {
         buildList {
-            add(TaskOption(HostWorkspace, "主机默认工作区"))
+            add(TaskOption(HostWorkspace, "无工作区（独立对话）"))
             val paths = workspaces.map { ProjectInfo(it.path, it.name, it.path, Wire.ACP) }
             SessionProjects.groups(paths + projects, emptyList()).forEach { group ->
                 val path = group.workspacePath

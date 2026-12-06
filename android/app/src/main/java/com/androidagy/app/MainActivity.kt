@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
             AgyTheme(dark) {
                 AgyNavigation(
                     repository = agy.repository,
+                    downloadManager = agy.downloadManager,
                     settings = settings,
                     sessionLink = requestedLink,
                     consumeSessionLink = { sessionLink.value = null },

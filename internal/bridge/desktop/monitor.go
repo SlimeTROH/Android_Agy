@@ -10,14 +10,16 @@ import (
 const monitorInterval = 250 * time.Millisecond
 
 type watchedSession struct {
-	path      string
-	runState  string
-	stateTime time.Time
-	tail      transcriptTail
-	lastErr   string
-	timing    turnObservation
-	usageSeen bool
-	draining  bool
+	path         string
+	runState     string
+	stateTime    time.Time
+	tail         transcriptTail
+	lastErr      string
+	timing       turnObservation
+	usageSeen    bool
+	draining     bool
+	hasStepIndex bool
+	maxStepIndex int64
 }
 
 type monitor struct {
@@ -158,6 +160,12 @@ func (m *monitor) read(ctx context.Context, id string, watched *watchedSession) 
 		}
 		if !present {
 			return nil
+		}
+		if step.Index != nil {
+			if watched.hasStepIndex && *step.Index <= watched.maxStepIndex {
+				return nil
+			}
+			watched.hasStepIndex, watched.maxStepIndex = true, *step.Index
 		}
 		if step.Type == "USER_INPUT" && !watched.timing.started.IsZero() {
 			watched.timing.index = step.Index

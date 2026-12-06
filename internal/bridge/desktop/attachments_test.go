@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/androidagy/androidagy/internal/bridge/engineprompt"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
@@ -30,9 +31,10 @@ func TestDesktopAttachmentForwardingAndHistory(t *testing.T) {
 		DisplayName string `json:"displayName"`
 	}
 	type nativeRequest struct {
-		ID    string                  `json:"cascadeId"`
-		Items []struct{ Text string } `json:"items"`
-		Media []nativeMedia           `json:"media"`
+		ID            string                  `json:"cascadeId"`
+		Items         []struct{ Text string } `json:"items"`
+		Media         []nativeMedia           `json:"media"`
+		CascadeConfig json.RawMessage         `json:"cascadeConfig"`
 	}
 	sent := make(chan nativeRequest, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -69,6 +71,35 @@ func TestDesktopAttachmentForwardingAndHistory(t *testing.T) {
 	if got, want := request.Media[0], (nativeMedia{MimeType: "image/png", InlineData: []byte{1, 2, 3}, DisplayName: "upload.png"}); !reflect.DeepEqual(got, want) {
 		t.Errorf("native Desktop image = %+v, want %+v", got, want)
 	}
+	if got, want := request.Items[0].Text, engineprompt.WithAttachments("", attachments[1:]); got != want {
+		t.Fatalf("Desktop text = %q, want only the non-inline attachment marker %q", got, want)
+	}
+	if err := client.SendWithAttachments(ctx, "session", "", attachments[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if imageOnly := <-sent; len(imageOnly.Items) != 1 || imageOnly.Items[0].Text != "" || len(imageOnly.Media) != 1 {
+		t.Fatalf("image-only send should keep an empty text item: %+v", imageOnly)
+	}
+	for _, mode := range []struct{ name, policy string }{
+		{"request-review", "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"},
+		{"default", ""},
+		{"auto", "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO"},
+		{"turbo", "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if err := client.SendWithAttachmentsAndMode(ctx, "session", "hello", nil, mode.name); err != nil {
+				t.Fatal(err)
+			}
+			got := string((<-sent).CascadeConfig)
+			var want string
+			if mode.policy != "" {
+				want = `{"plannerConfig":{"toolConfig":{"runCommand":{"autoCommandConfig":{"autoExecutionPolicy":"` + mode.policy + `"}}}}}`
+			}
+			if got != want {
+				t.Fatalf("Desktop cascadeConfig for %q = %q, want %q", mode.name, got, want)
+			}
+		})
+	}
 	path, err := client.transcriptPath("session")
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +107,10 @@ func TestDesktopAttachmentForwardingAndHistory(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	line := protocol.JSON(map[string]any{"type": "USER_INPUT", "content": request.Items[0].Text})
+	line := protocol.JSON(map[string]any{
+		"type": "USER_INPUT", "content": "<USER_REQUEST>\n" + request.Items[0].Text + "\n</USER_REQUEST>",
+		"media": []map[string]string{{"mime_type": "image/png", "uri": "file:///Desktop/media/upload.png"}},
+	})
 	if err := os.WriteFile(path, append(line, '\n'), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -89,8 +123,34 @@ func TestDesktopAttachmentForwardingAndHistory(t *testing.T) {
 	assertEventTypes(t, history, protocol.EventUserMessage)
 	for _, event := range []protocol.TimelineEvent{events[0], history[0]} {
 		var data protocol.UserMessageData
-		if err := json.Unmarshal(event.Data, &data); err != nil || event.Text != "" || !reflect.DeepEqual(data.Attachments, attachments) {
+		if err := json.Unmarshal(event.Data, &data); err != nil || event.Text != "<USER_REQUEST></USER_REQUEST>" ||
+			len(data.Attachments) != 2 || data.Attachments[0] != attachments[1] {
 			t.Fatalf("Desktop attachment timeline = %+v, %v", event, err)
 		}
+		image := data.Attachments[1]
+		if image.ID == "" || image.Name != "upload.png" || image.Kind != protocol.AttachmentImage ||
+			image.MimeType != "image/png" || image.LocalPath != "" || image.DownloadURL != "" {
+			t.Fatalf("Desktop transcript image metadata = %+v", image)
+		}
+	}
+}
+
+func TestDesktopTranscriptMediaWithoutAttachmentMarker(t *testing.T) {
+	events, err := transcriptEvents("session", []byte(`{
+		"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>What is this?</USER_REQUEST>",
+		"media":[{"mime_type":"image/jpeg","uri":"file:///private/folder/example.jpg"}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEventTypes(t, events, protocol.EventUserMessage)
+	var data protocol.UserMessageData
+	if err := json.Unmarshal(events[0].Data, &data); err != nil || len(data.Attachments) != 1 {
+		t.Fatalf("Desktop transcript media = %+v, %v", events[0], err)
+	}
+	ref := data.Attachments[0]
+	if ref.ID == "" || ref.Kind != protocol.AttachmentImage || ref.Name != "example.jpg" ||
+		ref.MimeType != "image/jpeg" || ref.LocalPath != "" || ref.DownloadURL != "" {
+		t.Fatalf("Desktop transcript media metadata = %+v", ref)
 	}
 }

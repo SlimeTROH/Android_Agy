@@ -62,6 +62,13 @@ func (d *daemon) cachedDesktop(id string) protocol.SessionSummary {
 	return protocol.SessionSummary{}
 }
 
+func (d *daemon) desktopMode(id string) string {
+	if mode, ok := d.desktopModes.Load(id); ok {
+		return mode.(string)
+	}
+	return ""
+}
+
 func (d *daemon) mergeSession(desktopRow, acpRow protocol.SessionSummary) protocol.SessionSummary {
 	if desktopRow.ID == "" {
 		return projectSummary(acpRow, d.workspaces)
@@ -70,6 +77,12 @@ func (d *daemon) mergeSession(desktopRow, acpRow protocol.SessionSummary) protoc
 		desktopRow.ProjectPath = desktopRow.CWD
 	}
 	if acpRow.ID == "" {
+		if mode := d.desktopMode(desktopRow.ID); mode != "" {
+			desktopRow.Mode = mode
+		} else if desktopRow.Mode == "" {
+			desktopRow.Mode = "default"
+		}
+		desktopRow.AvailableModes = desktop.AvailableModes()
 		if desktopRow.ApprovalPolicy == "" {
 			desktopRow.ApprovalPolicy = protocol.ApprovalAsk
 		}
@@ -267,6 +280,15 @@ func (d *daemon) update(ctx context.Context, current unifiedSession, input proto
 		return protocol.SessionSummary{}, failure(protocol.CodeBusy, "session is running in Antigravity Desktop")
 	}
 	summary := d.mergeSession(current.desktop, current.acp)
+	if current.desktop.ID != "" && current.acp.ID == "" &&
+		input.Mode != nil && *input.Mode != "" && desktop.SupportsMode(*input.Mode) &&
+		input.Title == nil && input.Archived == nil && input.Model == nil && input.Effort == nil && input.ApprovalPolicy == nil {
+		d.desktopModes.Store(summary.ID, *input.Mode)
+		summary.Mode = *input.Mode
+		summary.UpdatedAt = time.Now().UTC()
+		d.publishSummary(summary)
+		return summary, nil
+	}
 	metadata := protocol.SessionUpdate{Title: input.Title, Archived: input.Archived}
 	writeMetadata := current.desktop.ID != "" && (metadata.Title != nil || metadata.Archived != nil)
 	if writeMetadata && current.desktopErr != nil {
@@ -274,6 +296,11 @@ func (d *daemon) update(ctx context.Context, current unifiedSession, input proto
 	}
 	if writeMetadata {
 		input.Title, input.Archived = nil, nil
+	}
+	if input.Mode != nil {
+		if mode, approval, ok := acpModeOverride(*input.Mode); ok {
+			input.Mode, input.ApprovalPolicy = &mode, &approval
+		}
 	}
 	if input.Model != nil || input.Effort != nil || input.Mode != nil || input.ApprovalPolicy != nil || input.Title != nil || input.Archived != nil {
 		if _, err := d.ensureSession(ctx, current); err != nil {
@@ -305,6 +332,17 @@ func (d *daemon) update(ctx context.Context, current unifiedSession, input proto
 	summary = d.mergeSession(current.desktop, current.acp)
 	d.publishSummary(summary)
 	return summary, nil
+}
+
+func acpModeOverride(mode string) (string, protocol.ApprovalPolicy, bool) {
+	switch mode {
+	case "request-review":
+		return "default", protocol.ApprovalAsk, true
+	case "turbo":
+		return "auto", protocol.ApprovalAuto, true
+	default:
+		return "", "", false
+	}
 }
 
 func (d *daemon) send(ctx context.Context, current unifiedSession, text string, refs []protocol.AttachmentRef) error {
@@ -352,7 +390,7 @@ func (d *daemon) sendDesktop(ctx context.Context, summary protocol.SessionSummar
 	if err != nil {
 		return err
 	}
-	return d.desktop.SendWithAttachments(ctx, summary.ID, text, saved)
+	return d.desktop.SendWithAttachmentsAndMode(ctx, summary.ID, text, saved, d.desktopMode(summary.ID))
 }
 
 func (d *daemon) deleteSession(ctx context.Context, current unifiedSession, id string, running bool) error {
@@ -371,6 +409,7 @@ func (d *daemon) deleteSession(ctx context.Context, current unifiedSession, id s
 		}
 		d.desktopCatalog.Delete(id)
 	}
+	d.desktopModes.Delete(id)
 	d.turns.mu.Lock()
 	delete(d.turns.state, id)
 	d.turns.mu.Unlock()

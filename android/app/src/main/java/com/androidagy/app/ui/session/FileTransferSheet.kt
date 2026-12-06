@@ -29,7 +29,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -45,13 +44,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.androidagy.app.data.files.DownloadTaskStatus
 import com.androidagy.app.data.files.FileDownloadHelper
+import com.androidagy.app.data.files.FileDownloadManager
 import com.androidagy.app.data.protocol.AttachmentRef
 import com.androidagy.app.ui.attachments.attachmentSize
+import com.androidagy.app.ui.downloads.DownloadProgress
+import com.androidagy.app.ui.downloads.isInProgress
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -59,52 +63,50 @@ private enum class FileAction(val pendingLabel: String) {
     PREVIEW("正在准备预览…"), SAVE("正在保存…"), SHARE("正在准备分享…"), OPEN("正在打开文件…")
 }
 
-private data class FileProgress(val received: Long, val total: Long?)
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun FileTransferSheet(
+    hostId: String,
+    sessionId: String,
     path: String,
+    manager: FileDownloadManager,
     stageFile: suspend (String) -> AttachmentRef,
     download: suspend (AttachmentRef, File, (Long, Long?) -> Unit) -> Unit,
+    onDownloads: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var staged by remember(path) { mutableStateOf<AttachmentRef?>(null) }
-    var cached by remember(path) { mutableStateOf<File?>(null) }
+    val tasks by manager.tasks.collectAsStateWithLifecycle()
+    val task = tasks.firstOrNull { it.hostId == hostId && it.sessionId == sessionId && it.remotePath == path }
     var action by remember(path) { mutableStateOf<FileAction?>(null) }
     var preview by remember(path) { mutableStateOf(false) }
     var error by remember(path) { mutableStateOf<String?>(null) }
     var saved by remember(path) { mutableStateOf<String?>(null) }
-    val updates = remember(path) { MutableStateFlow<FileProgress?>(null) }
-    val progress by updates.collectAsState()
 
-    fun perform(next: FileAction) {
-        if (action != null) return
+    fun startOrRetry(): String {
+        val existing = manager.tasks.value.firstOrNull { it.hostId == hostId && it.sessionId == sessionId && it.remotePath == path }
+        if (existing == null) return manager.startDownload(hostId, sessionId, path, stageFile, download)
+        if (existing.status == DownloadTaskStatus.FAILED || existing.status == DownloadTaskStatus.CANCELED) {
+            manager.retry(existing.id, stageFile, download)
+        }
+        return existing.id
+    }
+
+    fun perform(next: FileAction?) {
+        if (action != null || task?.isInProgress == true) return
         action = next
         error = null
         saved = null
-        updates.value = null
         scope.launch {
             try {
-                val attachment = staged ?: stageFile(path).also { staged = it }
-                val file = cached?.takeIf { it.isFile && it.length() == attachment.size } ?: run {
-                    val destination = FileDownloadHelper.cacheFile(context, attachment)
-                    updates.value = FileProgress(0, attachment.size)
-                    try {
-                        download(attachment, destination) { received, total ->
-                            updates.value = FileProgress(received, total ?: attachment.size)
-                        }
-                    } catch (failure: Exception) {
-                        // A later action can stage the path again if the relay copy expired.
-                        staged = null
-                        throw failure
-                    }
-                    updates.value = null
-                    cached = destination
-                    destination
-                }
+                val id = startOrRetry()
+                if (next == null) return@launch
+                val completed = manager.tasks.first { list -> list.none { it.id == id && it.isInProgress } }
+                    .firstOrNull { it.id == id && it.status == DownloadTaskStatus.COMPLETED } ?: return@launch
+                val attachment = completed.attachment()
+                val file = completed.localPath?.let(::File)?.takeIf { it.isFile }
+                    ?: throw IllegalStateException("本地文件已不存在")
                 when (next) {
                     FileAction.PREVIEW -> if (attachment.kind == "image" || attachment.mimeType.startsWith("image/")) {
                         preview = true
@@ -113,6 +115,7 @@ internal fun FileTransferSheet(
                     }
                     FileAction.SAVE -> {
                         FileDownloadHelper.save(context, file, attachment)
+                        manager.markSavedToSystemDownloads(id)
                         saved = if (Build.VERSION.SDK_INT >= 29) "已保存到 Downloads/AndroidAgy/" else "已保存到应用下载目录"
                     }
                     FileAction.SHARE -> FileDownloadHelper.share(context, file, attachment)
@@ -124,14 +127,14 @@ internal fun FileTransferSheet(
                 error = failure.message?.takeIf(String::isNotBlank) ?: "文件操作失败"
             } finally {
                 action = null
-                updates.value = null
             }
         }
     }
 
-    val attachment = staged
-    val name = attachment?.name ?: path.replace('\\', '/').substringAfterLast('/').ifBlank { "文件" }
-    val enabled = action == null
+    val name = task?.fileName ?: path.replace('\\', '/').substringAfterLast('/').ifBlank { "文件" }
+    val completed = task?.takeIf { it.status == DownloadTaskStatus.COMPLETED }
+    val enabled = action == null && task?.isInProgress != true
+    val canPreview = completed == null || completed.kind == "image" || completed.mimeType.startsWith("image/")
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
@@ -144,44 +147,47 @@ internal fun FileTransferSheet(
                     Icon(Icons.Outlined.Close, contentDescription = "关闭")
                 }
             }
-            if (attachment != null) {
-                Text("${attachmentSize(attachment.size)} · ${attachment.mimeType}",
+            if (completed != null) {
+                Text("${attachmentSize(completed.totalBytes ?: completed.downloadedBytes)} · ${completed.mimeType}",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            FileTransferStatus(action, progress, error, saved)
+            if (task?.isInProgress == true) DownloadProgress(task)
+            else if (task != null && (task.status == DownloadTaskStatus.FAILED || task.status == DownloadTaskStatus.CANCELED)) {
+                Text(task.error ?: if (task.status == DownloadTaskStatus.FAILED) "下载失败" else "下载已停止",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            FileTransferStatus(action.takeUnless { task?.isInProgress == true }, error, saved)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(enabled = enabled, onClick = { perform(FileAction.PREVIEW) }) { Text("预览") }
-                Button(enabled = enabled, onClick = { perform(FileAction.SAVE) }) { Text("保存到手机") }
-                OutlinedButton(enabled = enabled, onClick = { perform(FileAction.SHARE) }) { Text("分享") }
+                if (task?.isInProgress == true) {
+                    Button(onClick = { manager.cancel(task.id) }) { Text("停止下载") }
+                } else {
+                    if (completed == null) Button(enabled = enabled, onClick = { perform(null) }) { Text("下载") }
+                    if (canPreview) OutlinedButton(enabled = enabled, onClick = { perform(FileAction.PREVIEW) }) { Text("预览") }
+                    OutlinedButton(enabled = enabled, onClick = { perform(FileAction.OPEN) }) { Text("用其他应用打开") }
+                    OutlinedButton(enabled = enabled && task?.savedToSystemDownloads != true, onClick = { perform(FileAction.SAVE) }) {
+                        Text(if (task?.savedToSystemDownloads == true) "已保存到手机" else "保存到手机")
+                    }
+                    OutlinedButton(enabled = enabled, onClick = { perform(FileAction.SHARE) }) { Text("分享") }
+                }
+                TextButton(onClick = onDownloads) { Text("查看全部下载") }
             }
         }
     }
 
-    val file = cached
+    val file = completed?.localPath?.let(::File)
     if (preview && file != null) {
         FileImagePreview(
             file = file, name = name, enabled = enabled,
             onClose = { preview = false }, onSave = { perform(FileAction.SAVE) },
             onShare = { perform(FileAction.SHARE) }, onOpen = { perform(FileAction.OPEN) },
-            status = { FileTransferStatus(action, progress, error, saved) },
+            status = { FileTransferStatus(action, error, saved) },
         )
     }
 }
 
 @Composable
-private fun FileTransferStatus(action: FileAction?, progress: FileProgress?, error: String?, saved: String?) {
-    if (progress != null) {
-        val total = progress.total?.takeIf { it > 0 }
-        val current = attachmentSize(progress.received)
-        val label = if (total == null) current else "$current / ${attachmentSize(total)}"
-        Text("正在下载 · $label", style = MaterialTheme.typography.bodySmall)
-        if (total != null) {
-            val fraction = (progress.received.toDouble() / total).coerceIn(0.0, 1.0).toFloat()
-            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-        } else {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-        }
-    } else if (action != null) {
+private fun FileTransferStatus(action: FileAction?, error: String?, saved: String?) {
+    if (action != null) {
         Text(action.pendingLabel, style = MaterialTheme.typography.bodySmall)
         LinearProgressIndicator(Modifier.fillMaxWidth())
     }

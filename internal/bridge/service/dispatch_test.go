@@ -70,79 +70,90 @@ func TestModelsListFallsBackToDesktop(t *testing.T) {
 func TestCreateUsesDesktopProjectForMatchingWorkspace(t *testing.T) {
 	const id, projectID = "native-create", "project-for-workspace"
 	const title, model, environment, prompt = "Phone task", "model-high", "env-1", "Initial prompt from phone"
-	home, workspace := t.TempDir(), t.TempDir()
+	workspace := t.TempDir()
 	path := filepath.ToSlash(workspace)
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
 	folderURI := (&url.URL{Scheme: "file", Path: path}).String()
-	var creates, sends atomic.Int32
-	client := newDesktopTestClient(t, home, func(w http.ResponseWriter, req *http.Request) {
-		switch req.URL.Path {
-		case testConversationService + "ListConversations":
-			_, _ = io.WriteString(w, `{"conversations":[]}`)
-		case testLanguageService + "ListProjects":
-			_, _ = fmt.Fprintf(w, `{"projectIds":[%q]}`, projectID)
-		case testLanguageService + "ReadProjects":
-			_, _ = fmt.Fprintf(w, `{"projects":[{"id":%q,"name":"Desktop workspace","projectResources":{"resources":[{"folderUri":%q}]}}]}`, projectID, folderURI)
-		case testConversationService + "CreateConversation":
-			creates.Add(1)
-			var got protocol.SessionCreate
-			if err := json.NewDecoder(req.Body).Decode(&got); err != nil || got.ProjectID != projectID ||
-				got.Title != title || got.Model != model || got.EnvironmentID != environment || got.CWD != "" || got.ApprovalPolicy != "" {
-				t.Errorf("unexpected Desktop create request: %+v, %v", got, err)
-			}
-			_, _ = fmt.Fprintf(w, `{"conversation":{"id":%q,"metadata":{"projectId":%q},"annotations":{"title":%q}}}`, id, projectID, title)
-		case testLanguageService + "SendUserCascadeMessage":
-			sends.Add(1)
-			assertDesktopPrompt(t, req, id, prompt)
-			_, _ = io.WriteString(w, `{}`)
-		default:
-			t.Errorf("unexpected Desktop request: %s", req.URL.Path)
-			http.NotFound(w, req)
-		}
-	})
-	manager, started := newRoutingACPManager(t)
-	d := &daemon{desktop: client, acp: manager, pending: newEventQueue(io.Discard), errors: io.Discard,
-		workspaces: []protocol.WorkspaceInfo{{Path: workspace}}}
 	cwd := filepath.ToSlash(workspace) + "/."
 	if runtime.GOOS == "windows" {
 		cwd = strings.ToUpper(cwd)
 	}
-	for _, tc := range []struct{ name, cwd string }{
-		{name: "host default workspace"},
-		{name: "explicit workspace", cwd: cwd},
+	for _, tc := range []struct {
+		name, cwd, mode, wantProject, wantCWD, wantMode, wantPolicy string
+	}{
+		{name: "workspace-less", wantMode: "default"},
+		{name: "explicit workspace", cwd: cwd, mode: "turbo", wantProject: projectID, wantCWD: workspace,
+			wantMode: "turbo", wantPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			input := protocol.SessionCreate{CWD: tc.cwd, Title: title, Model: model, EnvironmentID: environment,
+			var creates, sends atomic.Int32
+			client := newDesktopTestClient(t, t.TempDir(), func(w http.ResponseWriter, req *http.Request) {
+				switch req.URL.Path {
+				case testConversationService + "ListConversations":
+					_, _ = io.WriteString(w, `{"conversations":[]}`)
+				case testLanguageService + "ListProjects":
+					_, _ = fmt.Fprintf(w, `{"projectIds":[%q]}`, projectID)
+				case testLanguageService + "ReadProjects":
+					_, _ = fmt.Fprintf(w, `{"projects":[{"id":%q,"name":"Desktop workspace","projectResources":{"resources":[{"folderUri":%q}]}}]}`, projectID, folderURI)
+				case testConversationService + "CreateConversation":
+					creates.Add(1)
+					var got protocol.SessionCreate
+					if err := json.NewDecoder(req.Body).Decode(&got); err != nil || got.ProjectID != tc.wantProject ||
+						got.Title != title || got.Model != model || got.EnvironmentID != environment || got.CWD != "" ||
+						got.ApprovalPolicy != "" || got.Mode != "" {
+						t.Errorf("unexpected Desktop create request: %+v, %v", got, err)
+					}
+					nativeProject := tc.wantProject
+					if nativeProject == "" {
+						nativeProject = "outside-of-project"
+					}
+					_, _ = fmt.Fprintf(w, `{"conversation":{"id":%q,"metadata":{"projectId":%q},"annotations":{"title":%q}}}`, id, nativeProject, title)
+				case testLanguageService + "SendUserCascadeMessage":
+					sends.Add(1)
+					assertDesktopPrompt(t, req, id, prompt, tc.wantPolicy)
+					_, _ = io.WriteString(w, `{}`)
+				default:
+					t.Errorf("unexpected Desktop request: %s", req.URL.Path)
+					http.NotFound(w, req)
+				}
+			})
+			manager, started := newRoutingACPManager(t)
+			d := &daemon{desktop: client, acp: manager, pending: newEventQueue(io.Discard), errors: io.Discard,
+				workspaces: []protocol.WorkspaceInfo{{Path: workspace}}}
+			input := protocol.SessionCreate{CWD: tc.cwd, Mode: tc.mode, Title: title, Model: model, EnvironmentID: environment,
 				ApprovalPolicy: protocol.ApprovalAsk, Prompt: prompt}
-			wantCreates, wantSends := creates.Load()+1, sends.Load()+1
 			summary, err := d.create(t.Context(), protocol.Envelope{Data: protocol.JSON(input)})
-			if err != nil || summary.ID != id || summary.Engine != protocol.EngineDesktop || summary.ProjectID != projectID ||
-				summary.CWD != workspace || summary.InitialPromptError != "" || creates.Load() != wantCreates || sends.Load() != wantSends {
+			if err != nil || summary.ID != id || summary.Engine != protocol.EngineDesktop || summary.ProjectID != tc.wantProject ||
+				summary.CWD != tc.wantCWD || summary.Mode != tc.wantMode || summary.InitialPromptError != "" ||
+				creates.Load() != 1 || sends.Load() != 1 {
 				t.Fatalf("native create = %+v, %v; Desktop creates=%d, sends=%d", summary, err, creates.Load(), sends.Load())
 			}
-			if cached := d.cachedDesktop(id); cached.ID != id || cached.ProjectID != projectID {
+			if cached := d.cachedDesktop(id); cached.ID != id || cached.ProjectID != tc.wantProject {
 				t.Fatalf("Desktop session missing from catalog: %+v", cached)
 			}
 			if event, ok := d.pending.pop(); !ok || event.Method != protocol.MethodSessionStatus || event.SessionID != id {
 				t.Fatalf("Desktop summary event missing: %+v", event)
 			}
+			assertACPDidNotStart(t, started)
 		})
 	}
-	assertACPDidNotStart(t, started)
 }
 
 func TestCreateKeepsACPOverrides(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		engine   protocol.Engine
-		mode     string
-		approval protocol.ApprovalPolicy
+		name, mode, wantMode   string
+		engine                 protocol.Engine
+		approval, wantApproval protocol.ApprovalPolicy
 	}{
-		{name: "plan mode", mode: "plan", approval: protocol.ApprovalAsk},
-		{name: "auto approval", approval: protocol.ApprovalAuto},
-		{name: "explicit ACP engine", engine: protocol.EngineACP, approval: protocol.ApprovalAsk},
+		{name: "plan mode", mode: "plan", wantMode: "plan", approval: protocol.ApprovalAsk, wantApproval: protocol.ApprovalAsk},
+		{name: "auto approval", wantMode: "default", approval: protocol.ApprovalAuto, wantApproval: protocol.ApprovalAuto},
+		{name: "explicit ACP engine", engine: protocol.EngineACP, wantMode: "default", approval: protocol.ApprovalAsk, wantApproval: protocol.ApprovalAsk},
+		{name: "request review via ACP", engine: protocol.EngineACP, mode: "request-review", wantMode: "default",
+			approval: protocol.ApprovalAuto, wantApproval: protocol.ApprovalAsk},
+		{name: "turbo via ACP", engine: protocol.EngineACP, mode: "turbo", wantMode: "auto",
+			approval: protocol.ApprovalAsk, wantApproval: protocol.ApprovalAuto},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home, workspace := t.TempDir(), t.TempDir()
@@ -164,7 +175,7 @@ func TestCreateKeepsACPOverrides(t *testing.T) {
 			input := protocol.SessionCreate{CWD: workspace, Engine: tc.engine, Mode: tc.mode, ApprovalPolicy: tc.approval}
 			summary, err := d.create(t.Context(), protocol.Envelope{Data: protocol.JSON(input)})
 			if err != nil || summary.ID != routingFixtureSessionID || summary.Engine != protocol.EngineACP ||
-				summary.ApprovalPolicy != tc.approval || (tc.mode != "" && summary.Mode != tc.mode) {
+				summary.ApprovalPolicy != tc.wantApproval || summary.Mode != tc.wantMode {
 				t.Fatalf("ACP create = %+v, %v", summary, err)
 			}
 			if _, err := os.Stat(started); err != nil {
@@ -174,15 +185,34 @@ func TestCreateKeepsACPOverrides(t *testing.T) {
 	}
 }
 
-func assertDesktopPrompt(t *testing.T, req *http.Request, id, text string) {
+func assertDesktopPrompt(t *testing.T, req *http.Request, id, text, policy string) {
 	t.Helper()
 	var got struct {
 		ID    string `json:"cascadeId"`
 		Items []struct {
 			Text string `json:"text"`
 		} `json:"items"`
+		CascadeConfig *struct {
+			PlannerConfig struct {
+				ToolConfig struct {
+					RunCommand struct {
+						AutoCommandConfig struct {
+							AutoExecutionPolicy string
+						}
+					}
+				}
+			}
+		} `json:"cascadeConfig"`
 	}
 	if err := json.NewDecoder(req.Body).Decode(&got); err != nil || got.ID != id || len(got.Items) != 1 || got.Items[0].Text != text {
 		t.Errorf("unexpected Desktop prompt request: %+v, %v", got, err)
+		return
+	}
+	if policy == "" {
+		if got.CascadeConfig != nil {
+			t.Error("default Desktop mode sent an explicit cascade config")
+		}
+	} else if got.CascadeConfig == nil || got.CascadeConfig.PlannerConfig.ToolConfig.RunCommand.AutoCommandConfig.AutoExecutionPolicy != policy {
+		t.Errorf("Desktop cascade config = %+v, want autoExecutionPolicy %q", got.CascadeConfig, policy)
 	}
 }

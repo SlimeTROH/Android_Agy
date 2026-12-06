@@ -126,7 +126,7 @@ func (d *daemon) create(ctx context.Context, request protocol.Envelope) (protoco
 	if input.Engine != "" && input.Engine != protocol.EngineACP && input.Engine != protocol.EngineDesktop {
 		return protocol.SessionSummary{}, failure(protocol.CodeBadRequest, "unknown engine value")
 	}
-	if input.Engine != protocol.EngineACP && input.Mode == "" && input.Effort == "" &&
+	if input.Engine != protocol.EngineACP && desktop.SupportsMode(input.Mode) && input.Effort == "" &&
 		(input.ApprovalPolicy == "" || input.ApprovalPolicy == protocol.ApprovalAsk) && d.desktop.Health(ctx) == nil {
 		projectID := d.desktopProjectID(ctx, input)
 		if projectID != "" || input.CWD == "" {
@@ -147,6 +147,9 @@ func (d *daemon) create(ctx context.Context, request protocol.Envelope) (protoco
 		return protocol.SessionSummary{}, failure(protocol.CodeBadRequest, "cwd must be an existing directory on the host")
 	}
 	input.Engine = protocol.EngineACP
+	if mode, approval, ok := acpModeOverride(input.Mode); ok {
+		input.Mode, input.ApprovalPolicy = mode, approval
+	}
 	summary, err := d.acp.Create(ctx, input)
 	if err != nil {
 		return summary, err
@@ -186,13 +189,9 @@ func (d *daemon) desktopProjectID(ctx context.Context, input protocol.SessionCre
 	if id := input.ProjectID; id != "" && !strings.HasPrefix(id, "acp:") && !filepath.IsAbs(id) {
 		return id
 	}
-	cwd := input.CWD
-	if cwd == "" && len(d.workspaces) > 0 {
-		cwd = d.workspaces[0].Path
-	}
-	if cwd != "" {
+	if input.CWD != "" {
 		projects, _ := d.desktop.Projects(ctx)
-		path := protocol.ACPProjectID(cwd)
+		path := protocol.ACPProjectID(input.CWD)
 		for _, project := range projects {
 			if protocol.ACPProjectID(project.Path) == path {
 				return project.ID
@@ -208,6 +207,9 @@ func (d *daemon) createDesktop(ctx context.Context, input protocol.SessionCreate
 	})
 	if err != nil {
 		return native, err
+	}
+	if input.Mode != "" {
+		d.desktopModes.Store(native.ID, input.Mode)
 	}
 	native = d.mergeSession(native, protocol.SessionSummary{})
 	d.desktopCatalog.Store(native.ID, native)
