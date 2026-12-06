@@ -322,6 +322,108 @@ func assertAttachmentMessage(t *testing.T, event protocol.TimelineEvent, attachm
 	}
 }
 
+func TestACPPlanUpdatesAndChecklistToolCalls(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan protocol.TimelineEvent, 32)
+	dir := t.TempDir()
+	config := Config{Command: executable, StatePath: filepath.Join(dir, "sessions.json"),
+		Env:  []string{"ANDROIDAGY_TEST_MOCK_ACP=1", "ANDROIDAGY_TEST_ACP_PLAN=1"},
+		Emit: func(event protocol.TimelineEvent) { events <- event },
+	}
+	manager, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	session, err := manager.Create(ctx, protocol.SessionCreate{CWD: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Send(ctx, session.ID, "Show the plan"); err != nil {
+		t.Fatal(err)
+	}
+	first := waitEvent(t, ctx, events, protocol.EventPlanUpdate)
+	second := waitEvent(t, ctx, events, protocol.EventPlanUpdate)
+	third := waitEvent(t, ctx, events, protocol.EventPlanUpdate)
+	checklist := func(event protocol.TimelineEvent, status, callID string, steps []protocol.PlanStep) {
+		t.Helper()
+		var plan protocol.PlanData
+		if err := json.Unmarshal(event.Data, &plan); err != nil ||
+			event.Engine != protocol.EngineACP || event.SessionID != session.ID ||
+			event.Title != "任务列表" || event.Status != status || event.ToolCallID != callID ||
+			!slices.Equal(plan.Steps, steps) {
+			t.Fatalf("checklist event = %+v, steps = %+v, error = %v", event, plan.Steps, err)
+		}
+	}
+	checklist(first, "in_progress", "", []protocol.PlanStep{
+		{Title: "Review", Status: "done"}, {Title: "Ship", Status: "pending"},
+	})
+	checklist(second, "in_progress", "checklist", []protocol.PlanStep{
+		{Title: "Review", Status: "done"}, {Title: "Ship", Status: "in_progress"},
+	})
+	checklist(third, "completed", "checklist", []protocol.PlanStep{
+		{Title: "Review", Status: "done"}, {Title: "Ship", Status: "skipped"},
+	})
+	_ = waitEvent(t, ctx, events, protocol.EventDone)
+
+	history, err := manager.History(ctx, session.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plans []protocol.TimelineEvent
+	for _, event := range history {
+		switch event.Type {
+		case protocol.EventPlanUpdate:
+			plans = append(plans, event)
+		case protocol.EventToolCall, protocol.EventToolUpdate:
+			t.Fatalf("checklist also emitted a raw tool card: %+v", event)
+		}
+	}
+	if len(plans) != 3 {
+		t.Fatalf("history checklist count = %d, want 3", len(plans))
+	}
+
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	config.Emit = func(event protocol.TimelineEvent) {
+		if event.Type == protocol.EventPlanUpdate {
+			events <- event
+		}
+	}
+	reopened, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	history, err = reopened.History(ctx, session.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans = nil
+	for _, event := range history {
+		if event.Type == protocol.EventPlanUpdate {
+			plans = append(plans, event)
+		}
+	}
+	if len(plans) != 3 {
+		t.Fatalf("replayed checklist count = %d, want 3", len(plans))
+	}
+	checklist(plans[0], "in_progress", "", []protocol.PlanStep{
+		{Title: "Review", Status: "done"}, {Title: "Ship", Status: "pending"},
+	})
+	select {
+	case event := <-events:
+		t.Fatalf("historical checklist was emitted as a live update: %+v", event)
+	default:
+	}
+}
+
 func TestACPTracksLiveAndFinalUsageAndRestoresFooters(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -590,6 +692,19 @@ func mockACP() int {
 	chunk := func(kind, text string) {
 		notify(map[string]any{"sessionUpdate": kind, "content": promptContent{Type: "text", Text: text}})
 	}
+	testPlan := os.Getenv("ANDROIDAGY_TEST_ACP_PLAN") == "1"
+	notifyPlans := func() {
+		notify(map[string]any{"sessionUpdate": "plan", "entries": []map[string]string{
+			{"content": "Review", "status": "completed"}, {"title": "Ship", "status": "pending"},
+		}})
+		notify(map[string]any{"sessionUpdate": "tool_call", "title": "update_steps", "toolCallId": "checklist",
+			"rawInput": map[string]string{"steps": `[{"title":"Review","status":"done"},{"title":"Ship","status":"running"}]`}})
+		notify(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "checklist",
+			"args": map[string]any{"steps": []map[string]string{
+				{"title": "Review", "status": "done"}, {"title": "Ship", "status": "canceled"},
+			}}})
+		notify(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "checklist", "status": "completed"})
+	}
 	options := map[string][]string{"model": {"mock-model"}, "thought_level": {"low", "high"}, "mode": {"default", "plan"}}
 	current := map[string]string{"model": "mock-model", "thought_level": "high", "mode": "default"}
 	modeFixture := os.Getenv("ANDROIDAGY_TEST_ACP_MODES")
@@ -666,6 +781,9 @@ func mockACP() int {
 					chunk("agent_message_chunk", "fixture result")
 				} else if attachmentCapability != "" {
 					chunk("user_message_chunk", attachmentText)
+				} else if testPlan {
+					chunk("user_message_chunk", "Show the plan")
+					notifyPlans()
 				} else {
 					chunk("user_message_chunk", "restored")
 				}
@@ -742,6 +860,11 @@ func mockACP() int {
 			}
 			if len(params.Prompt) != 1 || params.Prompt[0].Type != "text" {
 				return 14
+			}
+			if testPlan {
+				notifyPlans()
+				result(frame.ID, map[string]string{"stopReason": "end_turn"})
+				continue
 			}
 			if testUsage {
 				switch params.Prompt[0].Text {

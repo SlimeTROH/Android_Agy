@@ -4,11 +4,13 @@ import com.androidagy.app.data.protocol.SessionSummary
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.Wire
 import com.androidagy.app.data.repository.AlertDisplay
+import com.androidagy.app.data.repository.AlertSession
 import com.androidagy.app.data.repository.CompletionAlerts
 import com.androidagy.app.data.repository.HostEvent
 import com.androidagy.app.data.repository.TaskAlertKind
 import com.androidagy.app.data.repository.alertKind
 import com.androidagy.app.data.repository.formatAlertDisplay
+import com.androidagy.app.data.repository.matchesConversation
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
@@ -18,6 +20,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TaskAlertsTest {
+    @Test
+    fun foregroundSuppressionRequiresBothTheHostAndConversation() {
+        val foreground = AlertSession("host-a", "conversation")
+        assertTrue(foreground.matchesConversation("host-a", "conversation"))
+        assertFalse(foreground.matchesConversation("host-b", "conversation"))
+        assertFalse(foreground.matchesConversation("host-a", "other"))
+        val background: AlertSession? = null
+        assertFalse(background.matchesConversation("host-a", "conversation"))
+    }
+
     @Test
     fun approvalDisplayNamesTheConversationWithoutToolDetails() {
         val summary = SessionSummary("session", Wire.DESKTOP, Wire.RUNNING, title = "部署助手")
@@ -70,6 +82,7 @@ class TaskAlertsTest {
         assertEquals(TaskAlertKind.COMPLETION, desktopFinish.alertKind())
         assertNull(event(Wire.PERMISSION_RESPONSE).alertKind())
         assertNull(event(Wire.TEXT_DELTA).alertKind())
+        assertNull(event(Wire.PLAN_UPDATE, "completed").alertKind())
         assertNull(event(Wire.STATUS_CHANGE, Wire.RUNNING).alertKind())
         assertNull(desktopFinish.copy(engine = Wire.ACP).alertKind())
         assertNull(desktopFinish.copy(data = null).alertKind())

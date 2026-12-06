@@ -216,6 +216,7 @@ const (
 	EventTextDelta          EventType = "text_delta"
 	EventToolCall           EventType = "tool_call"
 	EventToolUpdate         EventType = "tool_update"
+	EventPlanUpdate         EventType = "plan_update"
 	EventDiff               EventType = "diff"
 	EventStatusChange       EventType = "status_change"
 	EventUsageUpdate        EventType = "usage_update"
@@ -224,6 +225,15 @@ const (
 	EventError              EventType = "error"
 	EventDone               EventType = "done"
 )
+
+type PlanStep struct {
+	Title  string `json:"title"`
+	Status string `json:"status"`
+}
+
+type PlanData struct {
+	Steps []PlanStep `json:"steps"`
+}
 
 type TimelineEvent struct {
 	Type         EventType       `json:"type"`

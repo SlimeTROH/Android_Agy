@@ -103,7 +103,7 @@ func (step transcriptStep) events(id string) []protocol.TimelineEvent {
 		call := makeTextEvent(protocol.EventToolCall, step.Content)
 		call.ToolCallID, call.Title = step.ToolCallID, step.ToolName
 		call.Status = normalizeToolStatus(step.Status)
-		events = append(events, call)
+		events = append(events, withDesktopPlanUpdate(call))
 	case "GENERIC", "TOOL_RESULT", "TOOL_UPDATE":
 		update := makeTextEvent(protocol.EventToolUpdate, step.Content)
 		update.ToolCallID, update.Title = step.ToolCallID, step.ToolName
@@ -122,7 +122,7 @@ func (step transcriptStep) events(id string) []protocol.TimelineEvent {
 			call.ToolCallID = fmt.Sprintf("%d.%d", *step.Index, index)
 		}
 		call.Data = tool.Args
-		events = append(events, call)
+		events = append(events, withDesktopPlanUpdate(call))
 		if tool.Name == "edit_file" {
 			if diff, ok := editDiff(call, tool.Args); ok {
 				events = append(events, diff)
@@ -170,6 +170,16 @@ func (step transcriptStep) events(id string) []protocol.TimelineEvent {
 		}
 	}
 	return events
+}
+
+func withDesktopPlanUpdate(call protocol.TimelineEvent) protocol.TimelineEvent {
+	if call.Title == "update_steps" {
+		if plan, ok := protocol.ParsePlanUpdateArgs(call.Data); ok {
+			call.Type, call.Title, call.Status = protocol.EventPlanUpdate, "任务列表", plan.Status()
+			call.Data = protocol.JSON(plan)
+		}
+	}
+	return call
 }
 
 func (step transcriptStep) withUserMedia(event protocol.TimelineEvent) protocol.TimelineEvent {

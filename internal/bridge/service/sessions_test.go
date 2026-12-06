@@ -95,17 +95,28 @@ func serveHistoryACP() error {
 	return scanner.Err()
 }
 
-func newRoutingACPManager(t *testing.T) (*acp.Manager, string) {
+func newRoutingACPManager(t *testing.T, registered ...protocol.SessionSummary) (*acp.Manager, string) {
 	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	started := filepath.Join(t.TempDir(), "acp-started")
-	manager, err := acp.New(acp.Config{
+	config := acp.Config{
 		Command: executable,
 		Env:     []string{"ANDROIDAGY_TEST_BRIDGE_HISTORY_ACP=1", "ANDROIDAGY_TEST_BRIDGE_ACP_STARTED=" + started},
-	})
+	}
+	if len(registered) > 0 {
+		config.StatePath = filepath.Join(t.TempDir(), "acp.json")
+		rows := make([]map[string]protocol.SessionSummary, 0, len(registered))
+		for _, summary := range registered {
+			rows = append(rows, map[string]protocol.SessionSummary{"summary": summary})
+		}
+		if err := os.WriteFile(config.StatePath, protocol.JSON(rows), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager, err := acp.New(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,12 +175,19 @@ func TestNativeDesktopSessionReadsAndSendsWithoutACP(t *testing.T) {
 			http.NotFound(w, req)
 		}
 	})
-	manager, started := newRoutingACPManager(t)
+	manager, started := newRoutingACPManager(t, protocol.SessionSummary{
+		ID: id, Engine: protocol.EngineACP, Status: protocol.StatusIdle, CWD: t.TempDir(),
+		Mode: "plan", AvailableModes: []string{"plan"}, ApprovalPolicy: protocol.ApprovalAuto,
+	})
+	if stored, err := manager.Get(id); err != nil || stored.Mode != "plan" || manager.IsRunning(id) {
+		t.Fatalf("expected an idle ACP registry entry for the Desktop session: %+v, %v", stored, err)
+	}
 	d := &daemon{desktop: client, acp: manager, pending: newEventQueue(io.Discard), workspaces: []protocol.WorkspaceInfo{{Path: home}}}
 	result, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsGet, SessionID: id})
 	wantModes := []string{"request-review", "default", "auto", "turbo"}
 	if detail, ok := result.(protocol.SessionDetail); err != nil || !ok || detail.Session.ID != id ||
-		detail.Session.Engine != protocol.EngineDesktop || detail.Session.Mode != "default" || !slices.Equal(detail.Session.AvailableModes, wantModes) ||
+		detail.Session.Engine != protocol.EngineDesktop || detail.Session.Mode != "default" ||
+		detail.Session.ApprovalPolicy != protocol.ApprovalAsk || !slices.Equal(detail.Session.AvailableModes, wantModes) ||
 		countUserPrompt(detail.History, recorded) != 1 || gets.Load() == 0 {
 		t.Fatalf("native session read = %+v, %v; Desktop gets=%d", result, err, gets.Load())
 	}
@@ -426,7 +444,7 @@ func TestHealthyDesktopMissingSessionDoesNotDiscoverACP(t *testing.T) {
 	assertACPDidNotStart(t, started)
 }
 
-func TestGetSessionUsesCachedLiveACPWithDesktopHistory(t *testing.T) {
+func TestGetSessionMergesCachedACPIntoLatestDesktopPage(t *testing.T) {
 	const id = "shared-history-fixture"
 	const desktopPrompt = "newest Desktop prompt"
 	const livePrompt = "unflushed live ACP prompt"
@@ -437,8 +455,9 @@ func TestGetSessionUsesCachedLiveACPWithDesktopHistory(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
 		t.Fatal(err)
 	}
+	older := protocol.JSON(map[string]any{"type": "USER_INPUT", "content": "earlier Desktop prompt", "created_at": time.Now().Add(-time.Hour).UTC()})
 	step := protocol.JSON(map[string]any{"type": "USER_INPUT", "content": desktopPrompt, "created_at": time.Now().Add(-time.Minute).UTC()})
-	if err := os.WriteFile(transcript, append(step, '\n'), 0600); err != nil {
+	if err := os.WriteFile(transcript, append(append(append(older, '\n'), step...), '\n'), 0600); err != nil {
 		t.Fatal(err)
 	}
 	executable, err := os.Executable()
@@ -476,7 +495,7 @@ func TestGetSessionUsesCachedLiveACPWithDesktopHistory(t *testing.T) {
 	}
 	d := &daemon{acp: manager, desktop: desktop.New(home)}
 	current := unifiedSession{desktop: native, acp: local}
-	detail, err := d.getSession(ctx, current, 10, false, nil)
+	detail, err := d.getSession(ctx, current, 1, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,9 +503,19 @@ func TestGetSessionUsesCachedLiveACPWithDesktopHistory(t *testing.T) {
 		countUserPrompt(detail.History, historyFixtureReplay) != 0 {
 		t.Fatalf("getSession lost native or live history: %+v", detail.History)
 	}
+	if !detail.HasMoreHistory || detail.NextBeforeIndex == nil || *detail.NextBeforeIndex != 1 {
+		t.Fatalf("latest page lost its Desktop cursor after merging ACP history: %+v", detail)
+	}
+	previous, err := d.getSession(ctx, current, 1, false, detail.NextBeforeIndex)
+	if err != nil || len(previous.History) != 1 || countUserPrompt(previous.History, "earlier Desktop prompt") != 1 ||
+		previous.HasMoreHistory || previous.NextBeforeIndex != nil {
+		t.Fatalf("earlier page must contain only Desktop history: %+v, %v", previous, err)
+	}
 	if err := os.Remove(transcript); err != nil {
 		t.Fatal(err)
 	}
+	// ACP replay is still available if the Desktop Hub is offline.
+	current.desktopErr = desktop.ErrUnavailable
 	detail, err = d.getSession(ctx, current, 10, false, nil)
 	if err != nil || countUserPrompt(detail.History, historyFixtureReplay) != 1 {
 		t.Fatalf("getSession did not load ACP replay without a Desktop transcript: %+v, %v", detail.History, err)
@@ -506,28 +535,60 @@ func TestUnifiedCatalogPreservesNativeMetadataAndLiveACP(t *testing.T) {
 		AvailableModels: []protocol.ModelInfo{{ID: "acp-model"}}, AvailableEfforts: []string{"high"}, AvailableModes: []string{"plan"},
 		Effort: "high", Mode: "plan", ApprovalPolicy: protocol.ApprovalAuto, UpdatedAt: now.Add(time.Second)}
 	d := &daemon{}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var active, supplemental protocol.SessionSummary
+	var originalLocalWindow, originalLocalContext int64
+	d.acp, err = acp.New(acp.Config{
+		Command: executable, AppDataDir: "antigravity", Env: []string{"ANDROIDAGY_TEST_BRIDGE_HISTORY_ACP=1"},
+		Emit: func(event protocol.TimelineEvent) {
+			if event.Type != protocol.EventStatusChange || event.Status != protocol.StatusRunning {
+				return
+			}
+			live := local
+			live.Status = protocol.StatusRunning
+			live.Usage = &protocol.SessionUsage{Latest: &protocol.UsageMetrics{OutputTokens: 7}}
+			active = d.mergeSession(native, live)
+			originalLocalWindow, originalLocalContext = live.Usage.Latest.ContextWindow, live.Usage.Latest.ContextTokens
+			live.Usage.Latest.ContextWindow, live.Usage.Latest.ContextTokens = 200000, 200
+			supplemental = d.mergeSession(native, live)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.acp.Close()
 	rows := d.mergeCatalog(map[string]protocol.SessionSummary{native.ID: native}, []protocol.SessionSummary{local})
 	if len(rows) != 1 {
 		t.Fatalf("duplicate conversation in catalog: %+v", rows)
 	}
 	got := rows[0]
-	if !got.Archived || got.Status != protocol.StatusRunning || got.ModelName != local.ModelName || got.Model != local.Model ||
-		got.ProjectID != native.ProjectID || got.ProjectName != native.ProjectName || got.ProjectPath != root || got.CWD != local.CWD ||
-		got.Title != native.Title || got.UpdatedAt != local.UpdatedAt || got.CreatedAt != native.CreatedAt || got.ApprovalPolicy != protocol.ApprovalAuto ||
-		got.Mode != local.Mode || got.Effort != local.Effort || len(got.AvailableModes) != 1 || got.Usage != native.Usage {
-		t.Fatalf("invalid shared session: %+v", got)
+	if !got.Archived || got.Status != protocol.StatusRunning || got.Model != native.Model ||
+		got.ProjectID != native.ProjectID || got.ProjectName != native.ProjectName || got.ProjectPath != root || got.CWD != native.CWD ||
+		got.Title != native.Title || got.UpdatedAt != native.UpdatedAt || got.CreatedAt != native.CreatedAt || got.ApprovalPolicy != protocol.ApprovalAsk ||
+		got.Mode != "default" || !slices.Equal(got.AvailableModes, desktop.AvailableModes()) || got.Usage != native.Usage {
+		t.Fatalf("idle ACP entry replaced native Desktop metadata: %+v", got)
 	}
-	local.Status = protocol.StatusRunning
-	local.Usage = &protocol.SessionUsage{Latest: &protocol.UsageMetrics{OutputTokens: 7}}
-	if report := d.mergeSession(native, local).Usage; report.TurnCount != 2 || report.Latest.OutputTokens != 7 ||
+	if _, err := d.acp.EnsureLoaded(t.Context(), native.ID, root, native); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.acp.Send(t.Context(), native.ID, "live ACP fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if active.ModelName != local.ModelName || active.Model != local.Model || active.CWD != local.CWD ||
+		active.Mode != local.Mode || active.Effort != local.Effort || active.ApprovalPolicy != protocol.ApprovalAuto {
+		t.Fatalf("active ACP settings were lost: %+v", active)
+	}
+	if report := active.Usage; report == nil || report.TurnCount != 2 || report.Latest.OutputTokens != 7 ||
 		report.Latest.ContextWindow != 1000000 || report.Latest.ContextTokens != 100 {
-		t.Fatalf("live ACP telemetry lost Desktop usage or context: %+v, latest %+v", report, report.Latest)
+		t.Fatalf("live ACP telemetry lost Desktop usage or context: %+v", report)
 	}
-	if local.Usage.Latest.ContextWindow != 0 || local.Usage.Latest.ContextTokens != 0 {
-		t.Fatalf("merging modified the original ACP metrics: %+v", local.Usage.Latest)
+	if originalLocalWindow != 0 || originalLocalContext != 0 {
+		t.Fatalf("merging modified the original ACP context: %d, %d", originalLocalWindow, originalLocalContext)
 	}
-	local.Usage.Latest.ContextWindow, local.Usage.Latest.ContextTokens = 200000, 200
-	if latest := d.mergeSession(native, local).Usage.Latest; latest.ContextWindow != 200000 || latest.ContextTokens != 200 {
+	if latest := supplemental.Usage.Latest; latest.ContextWindow != 200000 || latest.ContextTokens != 200 {
 		t.Fatalf("reported ACP context was overwritten: %+v", latest)
 	}
 }
@@ -637,7 +698,8 @@ func TestHistoryDeduplicatesSplitPlanReplay(t *testing.T) {
 }
 
 func TestDisplayedWorkspaceIsNotANewFileAuthorization(t *testing.T) {
-	d := &daemon{workspaces: []protocol.WorkspaceInfo{{Path: t.TempDir()}}}
+	manager, _ := newRoutingACPManager(t)
+	d := &daemon{acp: manager, workspaces: []protocol.WorkspaceInfo{{Path: t.TempDir()}}}
 	local := protocol.SessionSummary{ID: "shared", Engine: protocol.EngineACP, CWD: t.TempDir()}
 	native := protocol.SessionSummary{ID: local.ID, Engine: protocol.EngineDesktop}
 	merged := d.mergeSession(native, local)

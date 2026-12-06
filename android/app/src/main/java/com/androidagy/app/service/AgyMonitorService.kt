@@ -57,6 +57,7 @@ class AgyMonitorService : Service() {
             started = true
             agy.setForegroundMonitor(true)
             observeConnections()
+            observeForegroundSession()
             observeApprovals()
             observeTaskEvents()
         }
@@ -81,14 +82,30 @@ class AgyMonitorService : Service() {
         }
     }
 
+    private fun observeForegroundSession() = scope.launch {
+        agy.repository.foregroundSession.collect { session ->
+            if (session == null) return@collect
+            for (posted in manager.activeNotifications) {
+                val tag = posted.tag ?: continue
+                val parts = tag.split('/', limit = 4)
+                if (parts.size != 4 || (parts[0] != "approval" && parts[0] != "task")) continue
+                if (parts[1] != session.hostId || parts[2] != session.sessionId) continue
+                manager.cancel(tag, posted.id)
+                approvalNotifications.remove(tag)
+            }
+        }
+    }
+
     private fun observeApprovals() = scope.launch {
         agy.repository.state.map { it.pendingApprovals }
             .combine(agy.notificationPermission) { approvals, allowed -> if (allowed) approvals else emptyList() }
             .distinctUntilChanged()
+            .combine(agy.repository.foregroundSession) { approvals, _ -> approvals }
             .collect { approvals ->
                 val current = mutableMapOf<String, Int>()
                 for (approval in approvals) {
                     val event = approval.event
+                    if (agy.repository.isForegroundSession(approval.hostId, event.sessionId)) continue
                     val permissionId = event.permissionId?.takeIf(String::isNotBlank) ?: continue
                     val kind = event.alertKind()
                     if (kind != TaskAlertKind.APPROVAL && kind != TaskAlertKind.CHOICE) continue
@@ -118,6 +135,7 @@ class AgyMonitorService : Service() {
             val now = SystemClock.elapsedRealtime()
             if (!completions.accept(update, now)) return@collect
             val sessionId = update.event.sessionId
+            if (agy.repository.isForegroundSession(update.hostId, sessionId)) return@collect
             val tag = "task/${update.hostId}/$sessionId/$now"
             val summary = agy.repository.state.value.hostStates[update.hostId]?.sessions?.get(sessionId)?.summary
             val display = formatAlertDisplay(TaskAlertKind.COMPLETION, sessionId, summary, update.event.title)

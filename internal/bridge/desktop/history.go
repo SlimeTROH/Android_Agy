@@ -260,6 +260,8 @@ func (s trajectoryHistoryStep) events(id string, index int64) []protocol.Timelin
 		step.Type, step.ToolCallID, step.ToolName = "TOOL_CALL", tool.ID, tool.Name
 		if json.Valid([]byte(tool.ArgumentsJSON)) {
 			step.Content = json.RawMessage(tool.ArgumentsJSON)
+		} else if tool.Name == "update_steps" {
+			step.Content = tool.Args
 		}
 	}
 	return step.events(id)

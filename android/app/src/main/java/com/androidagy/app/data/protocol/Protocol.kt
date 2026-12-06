@@ -46,6 +46,7 @@ object Wire {
     const val ERROR = "error"
     const val DONE = "done"
     const val USAGE_UPDATE = "usage_update"
+    const val PLAN_UPDATE = "plan_update"
 
     const val HOST_STATUS = "host.status"
     const val TIMELINE_EVENT = "timeline.event"

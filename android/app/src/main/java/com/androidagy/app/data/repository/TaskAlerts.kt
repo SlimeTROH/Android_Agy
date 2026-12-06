@@ -30,6 +30,9 @@ internal fun formatAlertDisplay(
 
 internal data class AlertSession(val hostId: String, val sessionId: String)
 
+internal fun AlertSession?.matchesConversation(hostId: String, sessionId: String): Boolean =
+    this != null && this.hostId == hostId && this.sessionId == sessionId
+
 internal data class PendingAlertKey(val session: AlertSession, val permissionId: String)
 
 internal fun PendingApproval.alertKey(): PendingAlertKey? =

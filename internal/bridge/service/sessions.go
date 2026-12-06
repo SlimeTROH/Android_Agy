@@ -20,6 +20,10 @@ type unifiedSession struct {
 	desktopErr error
 }
 
+func (s unifiedSession) useNativeDesktop(acpRunning bool) bool {
+	return s.desktop.ID != "" && s.desktopErr == nil && !acpRunning
+}
+
 func (d *daemon) lookupSession(ctx context.Context, id string) (unifiedSession, error) {
 	return d.lookupSessionWithDiscovery(ctx, id, true)
 }
@@ -88,7 +92,8 @@ func (d *daemon) mergeSession(desktopRow, acpRow protocol.SessionSummary) protoc
 	if desktopRow.ProjectPath == "" {
 		desktopRow.ProjectPath = desktopRow.CWD
 	}
-	if acpRow.ID == "" {
+	if acpRow.ID == "" || !d.acp.IsRunning(desktopRow.ID) {
+		desktopRow.Engine = protocol.EngineDesktop
 		if desktopRow.Mode == "" {
 			desktopRow.Mode = "default"
 		}
@@ -256,7 +261,9 @@ func (d *daemon) ensureSession(ctx context.Context, current unifiedSession) (pro
 
 func (d *daemon) getSession(ctx context.Context, current unifiedSession, limit int, desktopRunning bool, before *int) (protocol.SessionDetail, error) {
 	summary := d.mergeSession(current.desktop, current.acp)
-	if current.desktop.ID != "" && current.acp.ID == "" {
+	acpRunning := d.acp.IsRunning(summary.ID)
+	const historyWindow = 1000 // Larger than the ACP manager's entire cache.
+	if current.useNativeDesktop(acpRunning) {
 		history, hasMore, start, err := d.desktop.HistoryPageContext(ctx, summary.ID, limit, before)
 		if err != nil {
 			return protocol.SessionDetail{}, err
@@ -266,7 +273,23 @@ func (d *daemon) getSession(ctx context.Context, current unifiedSession, limit i
 		if start != nil {
 			baseIndex = *start
 		}
-		return sessionDetailWithPending(summary, history, hasMore, baseIndex, d.pendingDesktopInteractions(ctx, current.desktop, before)), nil
+		pending := d.pendingDesktopInteractions(ctx, current.desktop, before)
+		if before == nil {
+			if cached := d.acp.CachedHistory(summary.ID, historyWindow); len(cached) > 0 {
+				merged := mergeSessionHistory(history, cached, 0)
+				detail := sessionDetailWithPending(summary, merged, false, 0, pending)
+				if !detail.HistoryTruncated {
+					// Older pages contain only Desktop events. Keep their
+					// cursor in Desktop offsets even when this page has ACP events.
+					detail.HasMoreHistory, detail.HistoryTruncated, detail.NextBeforeIndex = hasMore, hasMore, start
+					return detail, nil
+				}
+			}
+		}
+		return sessionDetailWithPending(summary, history, hasMore, baseIndex, pending), nil
+	}
+	if current.desktop.ID != "" && !acpRunning && d.desktop.Health(ctx) == nil {
+		return protocol.SessionDetail{}, current.desktopErr
 	}
 	if before == nil && !desktopRunning {
 		loaded, err := d.ensureSession(ctx, current)
@@ -285,7 +308,6 @@ func (d *daemon) getSession(ctx context.Context, current unifiedSession, limit i
 			return protocol.SessionDetail{}, err
 		}
 	}
-	const historyWindow = 1000 // Larger than the ACP manager's entire cache.
 	acpHistory := d.acp.CachedHistory(summary.ID, historyWindow)
 	// Prefer the native transcript plus cached ACP turns. Loading a replay
 	// replaces that cache with untimed events, including unflushed live turns.
@@ -321,13 +343,12 @@ func (d *daemon) update(ctx context.Context, current unifiedSession, input proto
 		return protocol.SessionSummary{}, failure(protocol.CodeBusy, "session is running in Antigravity Desktop")
 	}
 	summary := d.mergeSession(current.desktop, current.acp)
-	if current.desktop.ID != "" && current.acp.ID == "" {
-		if current.desktopErr == nil {
-			return d.updateDesktop(ctx, current.desktop, summary, input)
-		}
-		if d.desktop.Health(ctx) == nil {
-			return summary, current.desktopErr
-		}
+	acpRunning := d.acp.IsRunning(summary.ID)
+	if current.useNativeDesktop(acpRunning) {
+		return d.updateDesktop(ctx, current.desktop, summary, input)
+	}
+	if current.desktop.ID != "" && !acpRunning && d.desktop.Health(ctx) == nil {
+		return summary, current.desktopErr
 	}
 	metadata := protocol.SessionUpdate{Title: input.Title, Archived: input.Archived}
 	writeMetadata := current.desktop.ID != "" && (metadata.Title != nil || metadata.Archived != nil)
@@ -447,13 +468,11 @@ func (d *daemon) send(ctx context.Context, current unifiedSession, text string, 
 	if acpRunning {
 		return acp.ErrBusy
 	}
-	if current.desktop.ID != "" && current.acp.ID == "" {
-		if current.desktopErr == nil {
-			return d.sendDesktop(ctx, summary, text, refs)
-		}
-		if d.desktop.Health(ctx) == nil {
-			return current.desktopErr
-		}
+	if current.useNativeDesktop(acpRunning) {
+		return d.sendDesktop(ctx, summary, text, refs)
+	}
+	if current.desktop.ID != "" && d.desktop.Health(ctx) == nil {
+		return current.desktopErr
 	}
 	if current.desktop.Status == protocol.StatusRunning {
 		return failure(protocol.CodeBusy, "session is running in Antigravity Desktop")

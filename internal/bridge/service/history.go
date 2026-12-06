@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -158,7 +159,7 @@ func mergeMirroredTurn(native, local []protocol.TimelineEvent) []protocol.Timeli
 		}
 	}
 	if localText > nativeText {
-		return local
+		return includeMirroredPlans(local, native)
 	}
 	merged := append([]protocol.TimelineEvent{}, native...)
 	for _, event := range local {
@@ -169,7 +170,34 @@ func mergeMirroredTurn(native, local []protocol.TimelineEvent) []protocol.Timeli
 			merged = append(merged, event)
 		}
 	}
-	return merged
+	return includeMirroredPlans(merged, local)
+}
+
+func includeMirroredPlans(events, mirror []protocol.TimelineEvent) []protocol.TimelineEvent {
+	inserted := false
+	for _, plan := range mirror {
+		if plan.Type != protocol.EventPlanUpdate {
+			continue
+		}
+		if !inserted {
+			events = slices.Clone(events)
+			inserted = true
+		}
+		position := len(events)
+		for i, event := range events {
+			if event.Type == protocol.EventUserMessage {
+				continue
+			}
+			if event.Type == protocol.EventDone ||
+				(plan.Timestamp.IsZero() && event.Type == protocol.EventPlanUpdate && !event.Timestamp.IsZero()) ||
+				(!plan.Timestamp.IsZero() && !event.Timestamp.IsZero() && plan.Timestamp.Before(event.Timestamp)) {
+				position = i
+				break
+			}
+		}
+		events = slices.Insert(events, position, plan)
+	}
+	return events
 }
 
 func historyTail(events []protocol.TimelineEvent, limit int) []protocol.TimelineEvent {

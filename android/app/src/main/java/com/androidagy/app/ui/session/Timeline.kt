@@ -70,6 +70,7 @@ internal fun summarizeErrorDetail(raw: String): String {
 internal fun TimelineEvent.isVisibleInTimeline(): Boolean = when (type) {
     Wire.USAGE_UPDATE -> false
     Wire.STATUS_CHANGE -> !title.isNullOrBlank()
+    Wire.PLAN_UPDATE -> taskChecklist() != null
     else -> true
 }
 

@@ -30,7 +30,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.androidagy.app.data.repository.AlertDisplay
 import com.androidagy.app.data.repository.AlertSession
@@ -70,17 +70,13 @@ private fun RepositoryState.bannerDisplay(kind: TaskAlertKind, session: AlertSes
 @Composable
 internal fun TopAlertBanner(
     repository: HostRepository,
-    activeHostId: String?,
-    activeSessionId: String?,
     contentReady: Boolean,
     onOpenSession: (hostId: String, sessionId: String) -> Unit,
     modifier: Modifier = Modifier,
     testTrigger: Int = 0,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val activeSession by rememberUpdatedState(
-        if (activeHostId != null && activeSessionId != null) AlertSession(activeHostId, activeSessionId) else null,
-    )
+    val activeSession by repository.foregroundSession.collectAsStateWithLifecycle()
     val seen = remember(repository) { mutableSetOf<PendingAlertKey>() }
     val completions = remember(repository) { CompletionAlerts() }
     var alert by remember(repository) { mutableStateOf<BannerAlert?>(null) }
@@ -101,7 +97,7 @@ internal fun TopAlertBanner(
                         }
                         for (approval in pending) {
                             val key = approval.alertKey() ?: continue
-                            if (!seen.add(key) || key.session == activeSession) continue
+                            if (!seen.add(key) || repository.isForegroundSession(key.session.hostId, key.session.sessionId)) continue
                             val kind = approval.event.alertKind() ?: continue
                             alert = BannerAlert(
                                 kind = kind,
@@ -118,6 +114,7 @@ internal fun TopAlertBanner(
                 val now = SystemClock.elapsedRealtime()
                 if (!completions.accept(update, now)) return@collect
                 val session = AlertSession(update.hostId, update.event.sessionId)
+                if (repository.isForegroundSession(session.hostId, session.sessionId)) return@collect
                 alert = BannerAlert(
                     kind = TaskAlertKind.COMPLETION,
                     session = session,
@@ -139,9 +136,8 @@ internal fun TopAlertBanner(
         )
         visible = true
     }
-    LaunchedEffect(activeHostId, activeSessionId, alert) {
-        val pendingSession = alert?.pendingKey?.session
-        if (pendingSession != null && pendingSession == activeSession) visible = false
+    LaunchedEffect(activeSession, alert) {
+        if (activeSession != null && alert?.session == activeSession) visible = false
     }
     LaunchedEffect(alert?.arrivedAt, visible) {
         if (visible) {

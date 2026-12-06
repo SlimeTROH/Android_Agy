@@ -46,3 +46,29 @@ func TestHistoryKeepsNewestDesktopTurnWhenACPReplayIsUntimed(t *testing.T) {
 		t.Fatalf("ACP-only history lost the replay: %+v", got)
 	}
 }
+
+func TestMirroredHistoryKeepsChecklistsFromEitherEngine(t *testing.T) {
+	now := time.Now().UTC()
+	for _, richEngine := range []protocol.Engine{protocol.EngineDesktop, protocol.EngineACP} {
+		rich := []protocol.TimelineEvent{
+			{Type: protocol.EventUserMessage, Engine: richEngine, Text: "check", Timestamp: now},
+			{Type: protocol.EventTextDelta, Engine: richEngine, Text: "full answer", Timestamp: now.Add(2 * time.Second)},
+		}
+		other := protocol.EngineDesktop
+		if richEngine == protocol.EngineDesktop {
+			other = protocol.EngineACP
+		}
+		mirror := []protocol.TimelineEvent{
+			{Type: protocol.EventUserMessage, Engine: other, Text: "check", Timestamp: now},
+			{Type: protocol.EventPlanUpdate, Engine: other, Timestamp: now.Add(time.Second)},
+		}
+		native, local := rich, mirror
+		if richEngine == protocol.EngineACP {
+			native, local = mirror, rich
+		}
+		got := mergeSessionHistory(native, local, 0)
+		if len(got) != 3 || got[1].Type != protocol.EventPlanUpdate || got[2].Text != "full answer" {
+			t.Fatalf("history with richer %s text lost checklist order: %+v", richEngine, got)
+		}
+	}
+}

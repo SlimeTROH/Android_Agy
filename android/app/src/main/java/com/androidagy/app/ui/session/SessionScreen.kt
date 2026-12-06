@@ -6,6 +6,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -65,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,9 +81,13 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.androidagy.app.data.files.FileDownloadManager
 import com.androidagy.app.data.protocol.AskQuestionAnswer
 import com.androidagy.app.data.protocol.AttachmentRef
@@ -331,7 +337,7 @@ fun SessionScreen(
             when {
                 visibleTimeline.isNotEmpty() -> TimelineList(
                     sessionId = session?.id.orEmpty(),
-                    timeline = visibleTimeline,
+                    sourceTimeline = visibleTimeline,
                     running = running,
                     connected = connected,
                     historyVersion = historyVersion,
@@ -467,7 +473,7 @@ internal fun timelineItemKeys(events: List<TimelineEvent>): List<String> {
 @Composable
 private fun TimelineList(
     sessionId: String,
-    timeline: List<TimelineEvent>,
+    sourceTimeline: List<TimelineEvent>,
     running: Boolean,
     connected: Boolean,
     historyVersion: Long,
@@ -480,6 +486,7 @@ private fun TimelineList(
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val timeline = remember(sourceTimeline) { consolidateTaskChecklists(sourceTimeline) }
     var followsLatest by remember(sessionId) { mutableStateOf(true) }
     val nearLatest by remember {
         derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 56 }
@@ -504,6 +511,32 @@ private fun TimelineList(
 
     val hasUnrevealed = pendingStreamTargets.any { (key, body) ->
         (revealedLengths[key] ?: 0) < body.length
+    }
+    val showStreamingIndicator = running || hasUnrevealed
+    val activeIndex = remember(timeline, running) { activeTaskChecklistIndex(timeline, running) }
+    val activeKey = activeIndex?.let(itemKeys::get)
+    val activeChecklist = remember(timeline, activeIndex) { activeIndex?.let { timeline[it].taskChecklist() } }
+    val activeLazyIndex = activeIndex?.let { timeline.lastIndex - it + if (showStreamingIndicator) 1 else 0 }
+    val expandedChecklists = remember(sessionId) { mutableStateMapOf<String, Boolean>() }
+    val checklistScrollStates = remember(sessionId) { mutableMapOf<String, ScrollState>() }
+    var viewportTopY by remember(sessionId) { mutableFloatStateOf(Float.NaN) }
+    var inlineTopInRoot by remember(sessionId, activeKey) { mutableFloatStateOf(Float.NaN) }
+    val pinned by remember(listState, activeKey, activeLazyIndex) {
+        derivedStateOf {
+            val visibleItems = listState.layoutInfo.visibleItemsInfo
+            // The measured index stays valid while the streaming indicator is inserted or removed.
+            val measuredIndex = visibleItems.firstOrNull { it.key == activeKey }?.index
+            shouldPinTaskChecklist(
+                activeLazyIndex = measuredIndex ?: activeLazyIndex,
+                minVisibleIndex = visibleItems.minOfOrNull { it.index },
+                maxVisibleIndex = visibleItems.maxOfOrNull { it.index },
+                inlineTopY = (inlineTopInRoot - viewportTopY).takeIf(Float::isFinite),
+            )
+        }
+    }
+
+    fun toggleChecklist(key: String) {
+        expandedChecklists[key] = !(expandedChecklists[key] ?: true)
     }
 
     LaunchedEffect(sessionId, historyVersion, pendingStreamTargets) {
@@ -570,7 +603,7 @@ private fun TimelineList(
         if (followsLatest && !listState.isScrollInProgress) listState.scrollToItem(0)
     }
 
-    Box(modifier.fillMaxWidth()) {
+    Box(modifier.fillMaxWidth().onGloballyPositioned { viewportTopY = it.positionInRoot().y }) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             state = listState,
@@ -578,7 +611,7 @@ private fun TimelineList(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (running || hasUnrevealed) {
+            if (showStreamingIndicator) {
                 item(key = "live-streaming-indicator") {
                     LiveStreamingPill(isStreamingText = hasUnrevealed)
                 }
@@ -588,16 +621,29 @@ private fun TimelineList(
                 key = { reversedIndex, _ -> itemKeys[timeline.lastIndex - reversedIndex] },
             ) { reversedIndex, event ->
                 val key = itemKeys[timeline.lastIndex - reversedIndex]
-                val streamable = event.type == Wire.TEXT_DELTA || event.type == Wire.THOUGHT_DELTA
-                val shown = if (streamable) (revealedLengths[key] ?: 0) else null
-                val fullLen = if (streamable) event.bodyText().length else 0
-                val isActivelyRevealing = streamable && shown != null && shown < fullLen
-                TimelineEntry(
-                    event = event,
-                    onFile = onFile,
-                    revealedLength = shown,
-                    isStreaming = isActivelyRevealing,
-                )
+                val checklist = remember(event) { event.taskChecklist() }
+                if (checklist != null) {
+                    val isActive = key == activeKey
+                    val positionModifier = if (isActive) {
+                        Modifier.onGloballyPositioned { inlineTopInRoot = it.positionInRoot().y }
+                    } else Modifier
+                    val visibility = if (isActive && pinned) {
+                        Modifier.alpha(0f).clearAndSetSemantics { }
+                    } else Modifier
+                    TaskChecklistCard(
+                        checklist = checklist,
+                        expanded = expandedChecklists[key] ?: true,
+                        onToggle = { toggleChecklist(key) },
+                        modifier = positionModifier.then(visibility),
+                        running = isActive && running,
+                        scrollState = checklistScrollStates.getOrPut(key) { ScrollState(0) },
+                    )
+                } else {
+                    val streamable = event.type == Wire.TEXT_DELTA || event.type == Wire.THOUGHT_DELTA
+                    val shown = if (streamable) (revealedLengths[key] ?: 0) else null
+                    val isActivelyRevealing = shown != null && shown < event.bodyText().length
+                    TimelineEntry(event, onFile, shown, isActivelyRevealing)
+                }
             }
             item(key = "history-pagination-header") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -622,6 +668,16 @@ private fun TimelineList(
                     }
                 }
             }
+        }
+        if (pinned && activeChecklist != null && activeKey != null) {
+            TaskChecklistCard(
+                checklist = activeChecklist,
+                expanded = expandedChecklists[activeKey] ?: true,
+                onToggle = { toggleChecklist(activeKey) },
+                modifier = Modifier.align(Alignment.TopCenter).zIndex(1f).padding(horizontal = 16.dp),
+                running = running,
+                scrollState = checklistScrollStates.getOrPut(activeKey) { ScrollState(0) },
+            )
         }
         if (!nearLatest) {
             SmallFloatingActionButton(

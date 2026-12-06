@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -17,7 +18,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -72,12 +77,33 @@ fun AgyNavigation(
     val downloads by downloadManager.tasks.collectAsStateWithLifecycle()
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
     val errors = remember { mutableStateMapOf<String, String>() }
     val actions = remember { mutableStateMapOf<String, Boolean>() }
     var ready by remember { mutableStateOf(false) }
     var testAlertTrigger by remember { mutableIntStateOf(0) }
     var diagnosticMessage by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(nav, lifecycle, repository) {
+        fun updateForegroundSession() {
+            val session = nav.currentBackStackEntry?.takeIf {
+                lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && it.destination.route == SESSION
+            }
+            repository.setForegroundSession(session?.arguments?.getString("hostId"), session?.arguments?.getString("sessionId"))
+        }
+
+        val routeObserver = NavController.OnDestinationChangedListener { _, _, _ -> updateForegroundSession() }
+        val lifecycleObserver = LifecycleEventObserver { _, _ -> updateForegroundSession() }
+        nav.addOnDestinationChangedListener(routeObserver)
+        lifecycle.addObserver(lifecycleObserver)
+        updateForegroundSession()
+        onDispose {
+            lifecycle.removeObserver(lifecycleObserver)
+            nav.removeOnDestinationChangedListener(routeObserver)
+            repository.setForegroundSession(null, null)
+        }
+    }
 
     suspend fun attempt(key: String, failure: String, work: suspend () -> Unit): Boolean {
         if (actions[key] == true) return false
@@ -400,7 +426,7 @@ fun AgyNavigation(
                         }
                     }
                 }
-                androidx.compose.runtime.DisposableEffect(hostId, sessionId) {
+                DisposableEffect(hostId, sessionId) {
                     repository.setActiveSession(hostId, sessionId)
                     onDispose { repository.setActiveSession(null, null) }
                 }
@@ -451,11 +477,8 @@ fun AgyNavigation(
                 )
             }
         }
-        val viewingSession = entry?.takeIf { it.destination.route == SESSION }
         TopAlertBanner(
             repository = repository,
-            activeHostId = viewingSession?.arguments?.getString("hostId"),
-            activeSessionId = viewingSession?.arguments?.getString("sessionId"),
             contentReady = ready,
             testTrigger = testAlertTrigger,
             onOpenSession = { hostId, sessionId ->

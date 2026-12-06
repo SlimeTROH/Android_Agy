@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,8 +44,8 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedDone := make(chan protocol.TimelineEvent, 1)
-	// Carry the ACP registration into the bridge so this fixture tests a
-	// resumed ACP session even though its transcript also appears in Desktop.
+	// Carry the idle ACP registration into the bridge to exercise Desktop
+	// ownership of a conversation already registered by ACP.
 	seed, err := acp.New(acp.Config{
 		Command: cli, AppDataDir: "antigravity", StatePath: filepath.Join(stateDir, "acp.json"),
 		Emit: func(event protocol.TimelineEvent) {
@@ -104,6 +105,10 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 	if err := seed.Close(); err != nil {
 		t.Fatal(err)
 	}
+	native, err := desktopClient.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	fallback := filepath.Join(work, "bridge-default")
 	if err := os.Mkdir(fallback, 0700); err != nil {
@@ -124,26 +129,15 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 		}
 	}
 	smokeCall(t, conn, hostID, id, protocol.MethodSessionsWatch, protocol.SessionGet{HistoryLimit: 100}, &history, observe)
-	if history.Session.ID != id || protocol.ACPProjectID(history.Session.CWD) != protocol.ACPProjectID(nativeCWD) ||
-		len(history.Session.AvailableModels) == 0 || len(history.Session.AvailableEfforts) == 0 ||
-		len(history.Session.AvailableModes) == 0 || history.Session.ApprovalPolicy != protocol.ApprovalAsk {
-		t.Fatalf("resumed conversation returned incomplete configuration: %+v", history.Session)
+	if history.Session.ID != id || history.Session.Engine != protocol.EngineDesktop ||
+		history.Session.CWD != native.CWD || !slices.Equal(history.Session.AvailableModes, desktop.AvailableModes()) {
+		t.Fatalf("idle ACP registration replaced native Desktop configuration: %+v", history.Session)
 	}
 	if historicalCount, liveCount := countUserPrompt(history.History, seedText), countUserPrompt(live, seedText); historicalCount != 1 || liveCount != 0 {
 		t.Fatalf("historical prompt count=%d in %d history events, live count=%d", historicalCount, len(history.History), liveCount)
 	}
 	smokeAssertSingleSession(t, conn, hostID, id)
-	smokeChangeConfiguration(t, conn, hostID, history.Session)
-	var mode string
-	for _, available := range history.Session.AvailableModes {
-		if available != "" && available != history.Session.Mode {
-			mode = available
-			break
-		}
-	}
-	if mode == "" {
-		t.Fatal("disposable conversation did not advertise an alternate mode")
-	}
+	mode := "turbo"
 	policy := protocol.ApprovalAuto
 	var updated protocol.SessionSummary
 	smokeCall(t, conn, hostID, id, protocol.MethodSessionsUpdate,
@@ -151,10 +145,14 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 	if updated.Mode != mode || updated.ApprovalPolicy != policy {
 		t.Fatalf("unified mode or approval update was missing: mode=%q policy=%q", updated.Mode, updated.ApprovalPolicy)
 	}
-	// Restore the ask policy before submitting the disposable prompt.
+	// Restore review mode before submitting the disposable prompt.
+	mode = "request-review"
 	policy = protocol.ApprovalAsk
 	smokeCall(t, conn, hostID, id, protocol.MethodSessionsUpdate,
-		protocol.SessionUpdate{Mode: &history.Session.Mode, ApprovalPolicy: &policy}, &updated)
+		protocol.SessionUpdate{Mode: &mode, ApprovalPolicy: &policy}, &updated)
+	if updated.Mode != mode || updated.ApprovalPolicy != policy {
+		t.Fatalf("could not restore Desktop review mode: mode=%q policy=%q", updated.Mode, updated.ApprovalPolicy)
+	}
 
 	const newText = "For the AndroidAgy handoff fixture, reply only with LIVE. Do not use tools."
 	var accepted struct{}
@@ -162,11 +160,11 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 	for !containsTurnDone(live) {
 		var frame protocol.Envelope
 		if err := conn.ReadJSON(&frame); err != nil {
-			t.Fatalf("waiting for the disposable ACP turn: %v", err)
+			t.Fatalf("waiting for the disposable Desktop turn: %v", err)
 		}
 		observe(frame)
 	}
-	// Give the Desktop watcher two polling intervals to see the ACP handoff.
+	// Give the Desktop watcher two polling intervals to detect any replay.
 	time.Sleep(1300 * time.Millisecond)
 	var replay protocol.ReplayResponse
 	smokeCall(t, conn, hostID, id, protocol.MethodEventsReplay, protocol.ReplayRequest{}, &replay)
@@ -178,7 +176,7 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 	for _, event := range live {
 		if event.Type == protocol.EventDone {
 			completions++
-			if event.Engine != protocol.EngineACP || event.Status != protocol.StatusIdle {
+			if event.Engine != protocol.EngineDesktop || event.Status != protocol.StatusIdle {
 				t.Fatalf("unexpected unified completion: %+v", event)
 			}
 		}
@@ -187,7 +185,7 @@ func TestUnifiedDisposableConversation(t *testing.T) {
 		t.Fatalf("history leaked into live replay or a turn duplicated: completions=%d, new prompts=%d, old prompts=%d",
 			completions, countUserPrompt(live, newText), countUserPrompt(live, seedText))
 	}
-	t.Log("Unified shared-store resume preserved history and exact cwd, updated mode and approval, deduplicated the session, and emitted one live turn")
+	t.Log("Desktop kept ownership despite the idle ACP record, preserved history, updated the preset, and emitted one live turn")
 }
 
 func connectDisposableBridge(t *testing.T, root, stateDir, workspace, cli string) (*websocket.Conn, string) {

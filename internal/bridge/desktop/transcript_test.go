@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -84,6 +85,78 @@ func TestTranscriptStepKeepsDistinctToolCalls(t *testing.T) {
 	if events[0].ToolCallID != "first" || events[0].StepIndex == nil || *events[0].StepIndex != 7 ||
 		events[1].ToolCallID != "second" || events[1].StepIndex != nil {
 		t.Fatalf("same-step calls must remain distinct: %+v", events)
+	}
+}
+
+func TestDesktopUpdateStepsPlanSnapshots(t *testing.T) {
+	steps := []protocol.PlanStep{
+		{Title: "Inspect files", Status: "completed"},
+		{Title: "Make changes", Status: "running"},
+		{Title: "Check output", Status: "pending"},
+		{Title: "Wait for review", Status: "in_progress"},
+		{Title: "Record result", Status: "done"},
+		{Title: "Run checks", Status: "error"},
+		{Title: "Skip fixture", Status: "canceled"},
+		{Title: "Skip retry", Status: "cancelled"},
+		{Title: "Skip duplicate", Status: "skipped"},
+		{Title: "Unexpected result", Status: "failed"},
+	}
+	wantStatus := []string{"done", "in_progress", "pending", "in_progress", "done", "failed", "skipped", "skipped", "skipped", "failed"}
+	for _, format := range []struct {
+		name  string
+		value any
+	}{
+		{name: "array", value: steps},
+		{name: "encoded array", value: string(protocol.JSON(steps))},
+	} {
+		t.Run(format.name, func(t *testing.T) {
+			args := protocol.JSON(map[string]any{"steps": format.value})
+			line := protocol.JSON(map[string]any{
+				"step_index": 7,
+				"type":       "PLANNER_RESPONSE",
+				"tool_calls": []map[string]any{{"id": "plan", "name": "update_steps", "args": args}},
+			})
+			transcript, err := transcriptEvents("session", line)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trajectory := trajectoryHistoryStep{Type: "CORTEX_STEP_TYPE_TOOL_CALL", Status: "CORTEX_STEP_STATUS_DONE"}
+			trajectory.Metadata.ToolCall = desktopInteractionTool{ID: "plan", Name: "update_steps", ArgumentsJSON: string(args)}
+			for source, events := range map[string][]protocol.TimelineEvent{
+				"transcript": transcript,
+				"trajectory": trajectory.events("session", 7),
+			} {
+				t.Run(source, func(t *testing.T) {
+					assertEventTypes(t, events, protocol.EventPlanUpdate)
+					event := events[0]
+					if event.Title != "任务列表" || event.Status != "in_progress" ||
+						event.ToolCallID != "plan" || event.StepIndex == nil || *event.StepIndex != 7 {
+						t.Fatalf("plan event = %+v", event)
+					}
+					var plan protocol.PlanData
+					if err := json.Unmarshal(event.Data, &plan); err != nil || len(plan.Steps) != len(steps) {
+						t.Fatalf("plan data = %+v, error = %v", plan, err)
+					}
+					for i, step := range plan.Steps {
+						if step.Title != steps[i].Title || step.Status != wantStatus[i] {
+							t.Errorf("step %d = %+v, want %q / %q", i, step, steps[i].Title, wantStatus[i])
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDesktopUpdateStepsCompletedPlan(t *testing.T) {
+	const line = `{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"Complete","status":"completed"},{"title":"Skip","status":"skipped"}]}}]}`
+	events, err := transcriptEvents("session", []byte(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEventTypes(t, events, protocol.EventPlanUpdate)
+	if events[0].Status != "completed" {
+		t.Fatalf("plan status = %q, want completed", events[0].Status)
 	}
 }
 

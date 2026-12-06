@@ -121,6 +121,8 @@ class HostRepository(
     private val links = ConcurrentHashMap<String, HostLink>()
     @Volatile private var monitoring = false
     @Volatile private var activeSession: ActiveSession? = null
+    private val _foregroundSession = MutableStateFlow<AlertSession?>(null)
+    internal val foregroundSession: StateFlow<AlertSession?> = _foregroundSession.asStateFlow()
     private val _state = MutableStateFlow(RepositoryState())
     val state: StateFlow<RepositoryState> = _state.asStateFlow()
     private val _events = MutableSharedFlow<HostEvent>(extraBufferCapacity = 64)
@@ -150,6 +152,13 @@ class HostRepository(
     fun setActiveSession(hostId: String?, sessionId: String?) {
         activeSession = if (hostId != null && sessionId != null) ActiveSession(hostId, sessionId) else null
     }
+
+    fun setForegroundSession(hostId: String?, sessionId: String?) {
+        _foregroundSession.value = if (hostId != null && sessionId != null) AlertSession(hostId, sessionId) else null
+    }
+
+    fun isForegroundSession(hostId: String, sessionId: String): Boolean =
+        foregroundSession.value.matchesConversation(hostId, sessionId)
 
     suspend fun pair(relayUrl: String, pairCode: String, deviceName: String, tlsPin: String? = null): HostProfile =
         pair(relayUrl, PairClaimRequest(pairCode = pairCode.trim(), deviceName = deviceName.trim()), tlsPin)

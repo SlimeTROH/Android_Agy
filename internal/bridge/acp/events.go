@@ -191,18 +191,25 @@ func (m *Manager) Cancel(ctx context.Context, id string) error {
 }
 
 type sessionUpdate struct {
-	Kind          string          `json:"sessionUpdate"`
-	Title         string          `json:"title"`
-	Status        string          `json:"status"`
-	ToolCallID    string          `json:"toolCallId"`
-	Name          string          `json:"name"`
-	ToolKind      string          `json:"kind"`
-	RawInput      json.RawMessage `json:"rawInput"`
-	Content       json.RawMessage `json:"content"`
-	ConfigOptions []configOption  `json:"configOptions"`
-	Used          *int64          `json:"used"`
-	Size          *int64          `json:"size"`
-	Usage         *acpUsage       `json:"usage"`
+	Kind       string          `json:"sessionUpdate"`
+	Title      string          `json:"title"`
+	Status     string          `json:"status"`
+	ToolCallID string          `json:"toolCallId"`
+	Name       string          `json:"name"`
+	ToolKind   string          `json:"kind"`
+	RawInput   json.RawMessage `json:"rawInput"`
+	Args       json.RawMessage `json:"args"`
+	Arguments  json.RawMessage `json:"arguments"`
+	Content    json.RawMessage `json:"content"`
+	Entries    []struct {
+		Content string `json:"content"`
+		Title   string `json:"title"`
+		Status  string `json:"status"`
+	} `json:"entries"`
+	ConfigOptions []configOption `json:"configOptions"`
+	Used          *int64         `json:"used"`
+	Size          *int64         `json:"size"`
+	Usage         *acpUsage      `json:"usage"`
 	acpUsage
 	AvailableCommands []availableCommand `json:"availableCommands"`
 }
@@ -295,9 +302,36 @@ func (m *Manager) handleUpdate(id string, raw json.RawMessage) {
 			event.Data = update.Content
 		}
 		m.emit(event)
+	case "plan":
+		if !m.acceptsTranscript(id) || update.Entries == nil {
+			return
+		}
+		steps := make([]protocol.PlanStep, 0, len(update.Entries))
+		for _, entry := range update.Entries {
+			title := entry.Content
+			if strings.TrimSpace(title) == "" {
+				title = entry.Title
+			}
+			steps = append(steps, protocol.PlanStep{Title: title, Status: entry.Status})
+		}
+		m.emitPlan(id, "", protocol.NewPlanData(steps))
 	case "tool_call", "tool_call_update":
 		if !m.acceptsTranscript(id) {
 			return
+		}
+		previousPlan := update.Kind == "tool_call_update" && m.isPlanToolCall(id, update.ToolCallID)
+		if update.Title == "update_steps" || update.Name == "update_steps" || previousPlan {
+			for _, args := range []json.RawMessage{update.RawInput, update.Args, update.Arguments} {
+				if plan, ok := protocol.ParsePlanUpdateArgs(args); ok {
+					m.emitPlan(id, update.ToolCallID, plan)
+					return
+				}
+			}
+			if previousPlan {
+				// The checklist already represents this tool call. Status-only
+				// acknowledgments contain no new snapshot for the timeline.
+				return
+			}
 		}
 		event.Type = protocol.EventToolCall
 		if update.Kind == "tool_call_update" {
@@ -325,6 +359,30 @@ func (m *Manager) handleUpdate(id string, raw json.RawMessage) {
 			m.emit(event)
 		}
 	}
+}
+
+func (m *Manager) emitPlan(id, toolCallID string, plan protocol.PlanData) {
+	m.emit(protocol.TimelineEvent{
+		Type: protocol.EventPlanUpdate, SessionID: id, ToolCallID: toolCallID,
+		Title: "任务列表", Status: plan.Status(), Data: protocol.JSON(plan),
+	})
+}
+
+func (m *Manager) isPlanToolCall(id, toolCallID string) bool {
+	if toolCallID == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if session := m.sessions[id]; session != nil {
+		for i := len(session.history) - 1; i >= 0; i-- {
+			event := session.history[i]
+			if event.ToolCallID == toolCallID && event.Type == protocol.EventPlanUpdate {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *Manager) acceptsTranscript(id string) bool {
