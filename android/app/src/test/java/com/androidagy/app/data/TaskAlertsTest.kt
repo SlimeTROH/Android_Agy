@@ -1,11 +1,14 @@
 package com.androidagy.app.data
 
+import com.androidagy.app.data.protocol.SessionSummary
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.Wire
+import com.androidagy.app.data.repository.AlertDisplay
 import com.androidagy.app.data.repository.CompletionAlerts
 import com.androidagy.app.data.repository.HostEvent
 import com.androidagy.app.data.repository.TaskAlertKind
 import com.androidagy.app.data.repository.alertKind
+import com.androidagy.app.data.repository.formatAlertDisplay
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
@@ -15,6 +18,49 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TaskAlertsTest {
+    @Test
+    fun approvalDisplayNamesTheConversationWithoutToolDetails() {
+        val summary = SessionSummary("session", Wire.DESKTOP, Wire.RUNNING, title = "部署助手")
+        assertEquals(
+            AlertDisplay("需要审批", "对话：部署助手"),
+            formatAlertDisplay(TaskAlertKind.APPROVAL, summary.id, summary, "run_command"),
+        )
+    }
+
+    @Test
+    fun allAlertKindsUseThePlainTitleAndTheConversationNameOnly() {
+        val summary = SessionSummary("session", Wire.DESKTOP, Wire.IDLE, title = "发布检查", projectName = "AndroidAgy")
+        assertEquals(
+            AlertDisplay("需要审批", "对话：发布检查"),
+            formatAlertDisplay(TaskAlertKind.APPROVAL, summary.id, summary, " "),
+        )
+        assertEquals(
+            AlertDisplay("需要选择", "对话：发布检查"),
+            formatAlertDisplay(TaskAlertKind.CHOICE, summary.id, summary, "选择设备"),
+        )
+        assertEquals(
+            AlertDisplay("任务完成", "对话：发布检查"),
+            formatAlertDisplay(TaskAlertKind.COMPLETION, summary.id, summary, "忽略完成事件标题"),
+        )
+    }
+
+    @Test
+    fun untitledConversationUsesTheProjectOrTheNewConversationLabel() {
+        val summary = SessionSummary("1234567890", Wire.DESKTOP, Wire.IDLE, title = " ", projectName = "工作台")
+        assertEquals(
+            AlertDisplay("需要选择", "对话：工作台"),
+            formatAlertDisplay(TaskAlertKind.CHOICE, summary.id, summary, null),
+        )
+        assertEquals(
+            AlertDisplay("任务完成", "对话：新对话"),
+            formatAlertDisplay(TaskAlertKind.COMPLETION, summary.id, summary.copy(projectName = " "), null),
+        )
+        assertEquals(
+            AlertDisplay("需要审批", "对话：新对话"),
+            formatAlertDisplay(TaskAlertKind.APPROVAL, summary.id, null, null),
+        )
+    }
+
     @Test
     fun onlyPendingInteractionsAndCleanCompletionsAreAlerts() {
         assertEquals(TaskAlertKind.APPROVAL, event(Wire.PERMISSION_REQUEST).alertKind())

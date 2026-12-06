@@ -3,13 +3,17 @@ package com.androidagy.app.ui.session
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -20,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +39,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.androidagy.app.data.protocol.ProtocolJson
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.UsageDisplay
 import com.androidagy.app.data.protocol.Wire
@@ -44,6 +50,22 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
+
+private const val ErrorSummaryLimit = 240
+private const val ExpandedDetailLimit = 8_000
+private val detailWhitespace = Regex("[\\s\\p{Z}]+")
+
+internal fun summarizeErrorDetail(raw: String): String {
+    val body = raw.trimStart()
+    val json = if (body.startsWith('{')) {
+        runCatching { ProtocolJson.parseToJsonElement(body) as? JsonObject }.getOrNull()
+    } else null
+    val message = sequenceOf("error", "message").mapNotNull { key ->
+        (json?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank)
+    }.firstOrNull() ?: body.lineSequence().firstOrNull(String::isNotBlank).orEmpty()
+    val compact = message.replace(detailWhitespace, " ").trim()
+    return if (compact.length > ErrorSummaryLimit) compact.take(ErrorSummaryLimit - 1).trimEnd() + "…" else compact
+}
 
 internal fun TimelineEvent.isVisibleInTimeline(): Boolean = when (type) {
     Wire.USAGE_UPDATE -> false
@@ -200,6 +222,9 @@ private fun ExpandableEntry(
 private fun TimelineNote(label: String, event: TimelineEvent, details: String? = null, error: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     val foreground = if (error) colors.onErrorContainer else colors.onSurfaceVariant
+    val detail = details?.takeIf(String::isNotBlank)
+    val collapsible = detail != null && (error || detail.length > 180 || detail.count { it == '\n' } >= 3)
+    var expanded by rememberSaveable(detail) { mutableStateOf(false) }
     Surface(
         Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp),
@@ -207,18 +232,64 @@ private fun TimelineNote(label: String, event: TimelineEvent, details: String? =
         contentColor = foreground,
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 SessionTag(
                     label,
                     container = if (error) colors.error else colors.surfaceContainerHigh,
                     foreground = if (error) colors.onError else foreground,
                 )
                 if (error && !event.errorCode.isNullOrBlank()) {
-                    Text(event.errorCode, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                    Text(
+                        event.errorCode,
+                        Modifier.weight(1f, fill = collapsible),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (collapsible) {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (collapsible && detail != null) {
+                    TextButton(
+                        onClick = { expanded = !expanded },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) { Text(if (expanded) "收起" else "展开详情") }
+                    if (expanded) CopyButton(label, detail)
                 }
             }
-            if (!details.isNullOrBlank()) {
-                SelectionContainer { Text(details, style = MaterialTheme.typography.bodySmall) }
+            if (detail != null) {
+                if (collapsible && !expanded) {
+                    val preview = remember(detail) { summarizeErrorDetail(detail) }
+                    Text(
+                        preview,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    val truncated = detail.length > ExpandedDetailLimit
+                    val body = remember(detail) {
+                        detail.take(ExpandedDetailLimit).let { visible ->
+                            if (truncated && visible.last().isHighSurrogate()) visible.dropLast(1) else visible
+                        }
+                    }
+                    SelectionContainer(
+                        modifier = if (collapsible) Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())
+                            else Modifier,
+                    ) { Text(body, style = MaterialTheme.typography.bodySmall) }
+                    if (truncated) {
+                        Text(
+                            "…（内容过长已截断，共 ${detail.length} 字符，可点复制获取完整内容）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = foreground.copy(alpha = 0.8f),
+                        )
+                    }
+                }
             }
             TokenStats(event, color = foreground)
         }

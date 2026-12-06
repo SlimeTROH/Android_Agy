@@ -1,11 +1,14 @@
 package com.androidagy.app.ui
 
 import android.os.SystemClock
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,7 +25,6 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -32,12 +34,14 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.androidagy.app.data.repository.AlertDisplay
 import com.androidagy.app.data.repository.AlertSession
 import com.androidagy.app.data.repository.CompletionAlerts
 import com.androidagy.app.data.repository.HostRepository
@@ -46,23 +50,22 @@ import com.androidagy.app.data.repository.RepositoryState
 import com.androidagy.app.data.repository.TaskAlertKind
 import com.androidagy.app.data.repository.alertKey
 import com.androidagy.app.data.repository.alertKind
+import com.androidagy.app.data.repository.formatAlertDisplay
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 private data class BannerAlert(
-    val kind: TaskAlertKind?,
+    val kind: TaskAlertKind,
     val session: AlertSession?,
-    val sessionTitle: String,
-    val detail: String?,
+    val display: AlertDisplay,
     val arrivedAt: Long,
     val pendingKey: PendingAlertKey? = null,
 )
 
-private fun RepositoryState.bannerSessionTitle(session: AlertSession): String =
-    hostStates[session.hostId]?.sessions?.get(session.sessionId)?.summary?.title?.takeIf(String::isNotBlank)
-        ?: "会话 ${session.sessionId.take(8)}"
+private fun RepositoryState.bannerDisplay(kind: TaskAlertKind, session: AlertSession, eventTitle: String?): AlertDisplay =
+    formatAlertDisplay(kind, session.sessionId, hostStates[session.hostId]?.sessions?.get(session.sessionId)?.summary, eventTitle)
 
 @Composable
 internal fun TopAlertBanner(
@@ -84,6 +87,8 @@ internal fun TopAlertBanner(
     var visible by remember(repository) { mutableStateOf(false) }
     var shownTestTrigger by remember(repository) { mutableStateOf(0) }
 
+    fun nextArrival(): Long = maxOf(SystemClock.elapsedRealtimeNanos(), (alert?.arrivedAt ?: -1L) + 1L)
+
     LaunchedEffect(repository, lifecycle, contentReady) {
         if (!contentReady) return@LaunchedEffect
         seen += repository.state.value.pendingApprovals.mapNotNull { it.alertKey() }
@@ -101,9 +106,8 @@ internal fun TopAlertBanner(
                             alert = BannerAlert(
                                 kind = kind,
                                 session = key.session,
-                                sessionTitle = repository.state.value.bannerSessionTitle(key.session),
-                                detail = approval.event.title?.takeIf(String::isNotBlank),
-                                arrivedAt = SystemClock.elapsedRealtime(),
+                                display = repository.state.value.bannerDisplay(kind, key.session, approval.event.title),
+                                arrivedAt = nextArrival(),
                                 pendingKey = key,
                             )
                             visible = true
@@ -117,9 +121,8 @@ internal fun TopAlertBanner(
                 alert = BannerAlert(
                     kind = TaskAlertKind.COMPLETION,
                     session = session,
-                    sessionTitle = repository.state.value.bannerSessionTitle(session),
-                    detail = null,
-                    arrivedAt = now,
+                    display = repository.state.value.bannerDisplay(TaskAlertKind.COMPLETION, session, update.event.title),
+                    arrivedAt = nextArrival(),
                 )
                 visible = true
             }
@@ -129,11 +132,10 @@ internal fun TopAlertBanner(
         if (!contentReady || testTrigger == 0 || testTrigger == shownTestTrigger) return@LaunchedEffect
         shownTestTrigger = testTrigger
         alert = BannerAlert(
-            kind = null,
+            kind = TaskAlertKind.COMPLETION,
             session = null,
-            sessionTitle = "应用内顶部提醒已正常显示",
-            detail = null,
-            arrivedAt = SystemClock.elapsedRealtime(),
+            display = AlertDisplay("任务完成", "对话：示例对话"),
+            arrivedAt = nextArrival(),
         )
         visible = true
     }
@@ -141,9 +143,9 @@ internal fun TopAlertBanner(
         val pendingSession = alert?.pendingKey?.session
         if (pendingSession != null && pendingSession == activeSession) visible = false
     }
-    LaunchedEffect(alert, visible) {
-        if (visible && alert?.pendingKey == null) {
-            delay(6_000L)
+    LaunchedEffect(alert?.arrivedAt, visible) {
+        if (visible) {
+            delay(4_500L)
             visible = false
         }
     }
@@ -154,38 +156,56 @@ internal fun TopAlertBanner(
         enter = slideInVertically { -it } + fadeIn(),
         exit = slideOutVertically { -it } + fadeOut(),
     ) {
-        val shown = alert ?: return@AnimatedVisibility
-        ElevatedCard(
-            modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
-            colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-            elevation = CardDefaults.elevatedCardElevation(defaultElevation = 8.dp),
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val icon = when (shown.kind) {
-                        TaskAlertKind.APPROVAL -> Icons.Rounded.NotificationsActive
-                        TaskAlertKind.CHOICE -> Icons.Rounded.HelpOutline
-                        TaskAlertKind.COMPLETION -> Icons.Rounded.CheckCircle
-                        null -> Icons.Rounded.NotificationsActive
-                    }
-                    Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Column(Modifier.weight(1f)) {
-                        Text(shown.kind?.title ?: "测试顶部提醒", style = MaterialTheme.typography.titleMedium)
-                        Text(shown.sessionTitle, style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        shown.detail?.takeIf { it != shown.sessionTitle }?.let {
-                            Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        AnimatedContent(
+            targetState = alert,
+            contentKey = { it?.arrivedAt },
+            transitionSpec = {
+                (slideInVertically { -it / 2 } + fadeIn()) togetherWith
+                    (slideOutVertically { -it / 2 } + fadeOut())
+            },
+            label = "Top alert replacement",
+        ) { shown ->
+            if (shown != null) {
+                fun dismiss(openSession: Boolean = false) {
+                    if (!visible || alert?.arrivedAt != shown.arrivedAt) return
+                    visible = false
+                    if (openSession) shown.session?.let { onOpenSession(it.hostId, it.sessionId) }
+                }
+
+                ElevatedCard(
+                    onClick = { dismiss(openSession = true) },
+                    modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()
+                        .pointerInput(shown.arrivedAt) {
+                            val threshold = 24.dp.toPx()
+                            var verticalDrag = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = { verticalDrag = 0f },
+                                onVerticalDrag = { _, amount ->
+                                    verticalDrag += amount
+                                    if (verticalDrag <= -threshold) dismiss()
+                                },
+                            )
+                        },
+                    colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                    elevation = CardDefaults.elevatedCardElevation(defaultElevation = 8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val icon = when (shown.kind) {
+                            TaskAlertKind.APPROVAL -> Icons.Rounded.NotificationsActive
+                            TaskAlertKind.CHOICE -> Icons.Rounded.HelpOutline
+                            TaskAlertKind.COMPLETION -> Icons.Rounded.CheckCircle
+                        }
+                        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column(Modifier.weight(1f)) {
+                            Text(shown.display.title, style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(shown.display.detail, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                    }
-                }
-                Row(Modifier.align(Alignment.End)) {
-                    TextButton(onClick = { visible = false }) { Text("关闭") }
-                    shown.session?.let { session ->
-                        TextButton(onClick = {
-                            visible = false
-                            onOpenSession(session.hostId, session.sessionId)
-                        }) { Text("查看") }
                     }
                 }
             }

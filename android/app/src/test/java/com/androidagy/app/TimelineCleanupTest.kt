@@ -4,6 +4,7 @@ import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.Wire
 import com.androidagy.app.data.repository.cleanUserPrompt
 import com.androidagy.app.ui.session.isVisibleInTimeline
+import com.androidagy.app.ui.session.summarizeErrorDetail
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -96,6 +97,35 @@ class TimelineCleanupTest {
         for (type in listOf(Wire.USER_MESSAGE, Wire.TEXT_DELTA, Wire.DONE)) {
             assertTrue(event(type).isVisibleInTimeline())
         }
+    }
+
+    @Test
+    fun summarizesJsonErrorsAndMessages() {
+        assertEquals("MCP connection lost", summarizeErrorDetail(
+            """ {"error":"MCP\nconnection\tlost","message":"other message","code":502}""",
+        ))
+        assertEquals("Tool unavailable", summarizeErrorDetail(
+            """ {"error":false,"message":"  Tool   unavailable  "}""",
+        ))
+    }
+
+    @Test
+    fun summarizesMultilineErrorFromFirstNonBlankLine() {
+        assertEquals(
+            "Request failed",
+            summarizeErrorDetail("\n \n  Request\t failed  \r\n    at plugins.mcp.connect\n    at runtime.dispatch"),
+        )
+        assertEquals("{broken JSON", summarizeErrorDetail("\n{broken JSON\nstack trace"))
+    }
+
+    @Test
+    fun boundsThePreviewOfA29KilobyteError() {
+        val raw = """{"error":"MCP failure: ${"x".repeat(29 * 1024)}"}"""
+        val preview = summarizeErrorDetail(raw)
+
+        assertTrue(preview.startsWith("MCP failure: "))
+        assertTrue(preview.endsWith("…"))
+        assertTrue(preview.length < 512)
     }
 
     private fun event(type: String, title: String? = null) =

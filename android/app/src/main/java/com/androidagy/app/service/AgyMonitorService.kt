@@ -26,6 +26,7 @@ import com.androidagy.app.data.network.SocketState
 import com.androidagy.app.data.repository.CompletionAlerts
 import com.androidagy.app.data.repository.TaskAlertKind
 import com.androidagy.app.data.repository.alertKind
+import com.androidagy.app.data.repository.formatAlertDisplay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -97,14 +98,9 @@ class AgyMonitorService : Service() {
                         current[tag] = existingId
                         continue
                     }
-                    val notice = alert(
-                        tag,
-                        kind.title,
-                        event.title?.takeIf(String::isNotBlank)
-                            ?: if (kind == TaskAlertKind.CHOICE) "打开会话回答问题" else "打开会话查看工具参数",
-                        approval.hostId,
-                        event.sessionId,
-                    )
+                    val summary = agy.repository.state.value.hostStates[approval.hostId]?.sessions?.get(event.sessionId)?.summary
+                    val display = formatAlertDisplay(kind, event.sessionId, summary, event.title)
+                    val notice = alert(tag, display.title, display.detail, approval.hostId, event.sessionId)
                     val id = alertNotificationId(tag)
                     if (updateNotification(tag, id, notice)) current[tag] = id
                 }
@@ -123,8 +119,10 @@ class AgyMonitorService : Service() {
             if (!completions.accept(update, now)) return@collect
             val sessionId = update.event.sessionId
             val tag = "task/${update.hostId}/$sessionId/$now"
+            val summary = agy.repository.state.value.hostStates[update.hostId]?.sessions?.get(sessionId)?.summary
+            val display = formatAlertDisplay(TaskAlertKind.COMPLETION, sessionId, summary, update.event.title)
             updateNotification(tag, alertNotificationId(tag),
-                alert(tag, TaskAlertKind.COMPLETION.title, "点按查看任务时间线", update.hostId, sessionId))
+                alert(tag, display.title, display.detail, update.hostId, sessionId))
         }
     }
 
@@ -217,7 +215,7 @@ class AgyMonitorService : Service() {
             ) return false
             val tag = "test/${SystemClock.elapsedRealtimeNanos()}"
             val launch = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            val notice = buildAlert(context, tag, "测试顶部提醒", "如果看到顶部弹窗，说明悬浮通知已正常工作", launch)
+            val notice = buildAlert(context, tag, "任务完成", "对话：示例对话", launch)
             manager.notify(tag, alertNotificationId(tag), notice)
             return true
         }

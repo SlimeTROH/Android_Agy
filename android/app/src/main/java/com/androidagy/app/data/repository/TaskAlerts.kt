@@ -1,5 +1,6 @@
 package com.androidagy.app.data.repository
 
+import com.androidagy.app.data.protocol.SessionSummary
 import com.androidagy.app.data.protocol.TimelineEvent
 import com.androidagy.app.data.protocol.Wire
 import kotlinx.serialization.json.JsonObject
@@ -8,8 +9,23 @@ import kotlinx.serialization.json.contentOrNull
 
 internal enum class TaskAlertKind(val title: String) {
     APPROVAL("需要审批"),
-    CHOICE("需要你做出选择"),
-    COMPLETION("任务已完成"),
+    CHOICE("需要选择"),
+    COMPLETION("任务完成"),
+}
+
+internal data class AlertDisplay(val title: String, val detail: String)
+
+@Suppress("UNUSED_PARAMETER")
+internal fun formatAlertDisplay(
+    kind: TaskAlertKind,
+    sessionId: String,
+    summary: SessionSummary?,
+    eventTitle: String?,
+): AlertDisplay {
+    val sessionName = summary?.title?.takeIf(String::isNotBlank)
+        ?: summary?.projectName?.takeIf(String::isNotBlank)
+        ?: "新对话"
+    return AlertDisplay(kind.title, "对话：$sessionName")
 }
 
 internal data class AlertSession(val hostId: String, val sessionId: String)
