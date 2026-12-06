@@ -39,7 +39,7 @@ class AgyMonitorService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val agy get() = application as AgyApplication
     private val manager get() = getSystemService(NotificationManager::class.java)
-    private val approvalTags = mutableSetOf<String>()
+    private val approvalNotifications = mutableMapOf<String, Int>()
     private var started = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -50,7 +50,7 @@ class AgyMonitorService : Service() {
             return START_NOT_STICKY
         }
         if (!started) {
-            createChannels()
+            createChannels(manager)
             val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
             ServiceCompat.startForeground(this, STATUS_ID, statusNotification(0, 0), type)
             started = true
@@ -64,28 +64,11 @@ class AgyMonitorService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
-        approvalTags.forEach { manager.cancel(it, ALERT_ID) }
-        approvalTags.clear()
+        approvalNotifications.forEach { (tag, id) -> manager.cancel(tag, id) }
+        approvalNotifications.clear()
         agy.setForegroundMonitor(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
-    }
-
-    private fun createChannels() {
-        manager.createNotificationChannels(listOf(
-            NotificationChannel(CHANNEL_STATUS, "连接状态", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "后台 WebSocket 连接状态"
-                setShowBadge(false)
-            },
-            NotificationChannel(CHANNEL_ALERTS, "重要提醒（审批/选择/完成）", NotificationManager.IMPORTANCE_HIGH).apply {
-                enableVibration(true)
-                vibrationPattern = longArrayOf(0, 150, 100, 150)
-                enableLights(true)
-                setSound(Settings.System.DEFAULT_NOTIFICATION_URI,
-                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build())
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            },
-        ))
     }
 
     private fun observeConnections() = scope.launch {
@@ -102,15 +85,16 @@ class AgyMonitorService : Service() {
             .combine(agy.notificationPermission) { approvals, allowed -> if (allowed) approvals else emptyList() }
             .distinctUntilChanged()
             .collect { approvals ->
-                val current = mutableSetOf<String>()
+                val current = mutableMapOf<String, Int>()
                 for (approval in approvals) {
                     val event = approval.event
                     val permissionId = event.permissionId?.takeIf(String::isNotBlank) ?: continue
                     val kind = event.alertKind()
                     if (kind != TaskAlertKind.APPROVAL && kind != TaskAlertKind.CHOICE) continue
                     val tag = "approval/${approval.hostId}/${event.sessionId}/$permissionId"
-                    if (tag in approvalTags) {
-                        current += tag
+                    val existingId = approvalNotifications[tag]
+                    if (existingId != null) {
+                        current[tag] = existingId
                         continue
                     }
                     val notice = alert(
@@ -121,11 +105,14 @@ class AgyMonitorService : Service() {
                         approval.hostId,
                         event.sessionId,
                     )
-                    if (updateNotification(tag, ALERT_ID, notice)) current += tag
+                    val id = alertNotificationId(tag)
+                    if (updateNotification(tag, id, notice)) current[tag] = id
                 }
-                (approvalTags - current).forEach { manager.cancel(it, ALERT_ID) }
-                approvalTags.clear()
-                approvalTags.addAll(current)
+                approvalNotifications.forEach { (tag, id) ->
+                    if (tag !in current) manager.cancel(tag, id)
+                }
+                approvalNotifications.clear()
+                approvalNotifications.putAll(current)
             }
     }
 
@@ -136,7 +123,7 @@ class AgyMonitorService : Service() {
             if (!completions.accept(update, now)) return@collect
             val sessionId = update.event.sessionId
             val tag = "task/${update.hostId}/$sessionId/$now"
-            updateNotification(tag, ALERT_ID,
+            updateNotification(tag, alertNotificationId(tag),
                 alert(tag, TaskAlertKind.COMPLETION.title, "点按查看任务时间线", update.hostId, sessionId))
         }
     }
@@ -156,23 +143,8 @@ class AgyMonitorService : Service() {
             .build()
     }
 
-    private fun alert(tag: String, title: String, detail: String, hostId: String, sessionId: String): Notification {
-        val launch = MainActivity.sessionIntent(this, hostId, sessionId)
-        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        val pending = PendingIntent.getActivity(this, tag.hashCode(), launch, flags)
-        return NotificationCompat.Builder(this, CHANNEL_ALERTS)
-            .setSmallIcon(R.drawable.ic_monitor)
-            .setContentTitle(title)
-            .setContentText(detail)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
-            .setContentIntent(pending)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setAutoCancel(true)
-            .build()
-    }
+    private fun alert(tag: String, title: String, detail: String, hostId: String, sessionId: String): Notification =
+        buildAlert(this, tag, title, detail, MainActivity.sessionIntent(this, hostId, sessionId))
 
     @SuppressLint("MissingPermission")
     private fun updateNotification(tag: String?, id: Int, notification: Notification): Boolean {
@@ -183,9 +155,84 @@ class AgyMonitorService : Service() {
 
     companion object {
         private const val STATUS_ID = 972
-        private const val ALERT_ID = 973
         private const val CHANNEL_STATUS = "agy-connection"
-        private const val CHANNEL_ALERTS = "agy-alerts-popup-v2"
+        private const val CHANNEL_ALERTS = "agy-alerts-popup-v3"
+
+        internal fun prepareNotificationChannels(context: Context) {
+            createChannels(context.getSystemService(NotificationManager::class.java))
+        }
+
+        private fun createChannels(manager: NotificationManager) {
+            manager.deleteNotificationChannel("agy-approval")
+            manager.deleteNotificationChannel("agy-task")
+            manager.deleteNotificationChannel("agy-alerts-popup-v2")
+            manager.createNotificationChannels(listOf(
+                NotificationChannel(CHANNEL_STATUS, "连接状态", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "后台 WebSocket 连接状态"
+                    setShowBadge(false)
+                },
+                NotificationChannel(CHANNEL_ALERTS, "重要提醒（审批/选择/完成）", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "需要审批、需要选择或任务完成时弹出顶部提醒"
+                    enableVibration(true)
+                    vibrationPattern = longArrayOf(0, 180, 100, 180)
+                    enableLights(true)
+                    setSound(Settings.System.DEFAULT_NOTIFICATION_URI, AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build())
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                },
+            ))
+        }
+
+        private fun alertNotificationId(tag: String): Int = tag.hashCode()
+
+        private fun buildAlert(context: Context, tag: String, title: String, detail: String, launch: Intent): Notification {
+            val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            val pending = PendingIntent.getActivity(context, tag.hashCode(), launch, flags)
+            return NotificationCompat.Builder(context, CHANNEL_ALERTS)
+                .setSmallIcon(R.drawable.ic_monitor)
+                .setContentTitle(title)
+                .setContentText(detail)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+                .setContentIntent(pending)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setTicker(title)
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+                .setOnlyAlertOnce(false)
+                .setAutoCancel(true)
+                .build()
+        }
+
+        @SuppressLint("MissingPermission")
+        fun sendTestAlert(context: Context): Boolean {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            createChannels(manager)
+            if (!notificationsAllowed(context) ||
+                manager.getNotificationChannel(CHANNEL_ALERTS)?.importance == NotificationManager.IMPORTANCE_NONE
+            ) return false
+            val tag = "test/${SystemClock.elapsedRealtimeNanos()}"
+            val launch = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            val notice = buildAlert(context, tag, "测试顶部提醒", "如果看到顶部弹窗，说明悬浮通知已正常工作", launch)
+            manager.notify(tag, alertNotificationId(tag), notice)
+            return true
+        }
+
+        fun openAlertChannelSettings(context: Context) {
+            createChannels(context.getSystemService(NotificationManager::class.java))
+            val channelSettings = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL_ALERTS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { context.startActivity(channelSettings) }.isSuccess) return
+            context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
 
         fun start(context: Context) = ContextCompat.startForegroundService(context, Intent(context, AgyMonitorService::class.java))
 

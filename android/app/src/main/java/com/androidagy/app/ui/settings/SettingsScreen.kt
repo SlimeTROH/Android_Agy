@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -60,6 +62,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,6 +72,7 @@ import com.androidagy.app.data.protocol.QuotaSummary
 import com.androidagy.app.data.protocol.UsageDisplay
 import com.androidagy.app.data.protocol.Wire
 import com.androidagy.app.data.repository.HostChoice
+import com.androidagy.app.service.AgyMonitorService
 import com.androidagy.app.ui.dashboard.transportLabel
 import kotlinx.coroutines.CancellationException
 
@@ -95,6 +99,7 @@ fun SettingsScreen(
     onBackground: (Boolean) -> Unit,
     onTheme: (ThemeChoice) -> Unit,
     onRequestNotifications: () -> Unit,
+    onTestAlert: () -> Unit,
     onRefreshDiagnostics: (() -> Unit)? = null,
     diagnosticMessage: String? = null,
     loadQuota: (suspend () -> QuotaSummary)? = null,
@@ -141,6 +146,7 @@ fun SettingsScreen(
             onBackground = onBackground,
             onTheme = onTheme,
             onRequestNotifications = onRequestNotifications,
+            onTestAlert = onTestAlert,
             onRefreshDiagnostics = onRefreshDiagnostics,
             diagnosticMessage = diagnosticMessage,
             loadQuota = loadQuota,
@@ -149,6 +155,7 @@ fun SettingsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HostSettingsBody(
     hosts: List<HostChoice>,
@@ -164,12 +171,15 @@ fun HostSettingsBody(
     onBackground: (Boolean) -> Unit,
     onTheme: (ThemeChoice) -> Unit,
     onRequestNotifications: () -> Unit,
+    onTestAlert: () -> Unit,
     onRefreshDiagnostics: (() -> Unit)? = null,
     diagnosticMessage: String? = null,
     loadQuota: (suspend () -> QuotaSummary)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     var removing by remember { mutableStateOf<HostChoice?>(null) }
+    var testAlertBlocked by remember { mutableStateOf(false) }
     val active = hosts.firstOrNull { it.id == selectedHostId }
     val activeStatus = host?.takeIf { it.host.id == active?.id }
     val colors = MaterialTheme.colorScheme
@@ -374,6 +384,28 @@ fun HostSettingsBody(
                 } else {
                     TextButton(onClick = onRequestNotifications) { Text("去开启") }
                 }
+            }
+            FlowRow(
+                Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TextButton(onClick = { AgyMonitorService.openAlertChannelSettings(context) }) {
+                    Text("悬浮通知设置")
+                }
+                TextButton(onClick = {
+                    testAlertBlocked = !AgyMonitorService.sendTestAlert(context)
+                    onTestAlert()
+                }) {
+                    Text("测试提醒弹窗")
+                }
+            }
+            if (testAlertBlocked) {
+                Text(
+                    "系统提醒未发送，请检查通知权限与悬浮通知设置。",
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
             }
         }
 

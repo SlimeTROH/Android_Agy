@@ -20,7 +20,7 @@ internal fun PendingApproval.alertKey(): PendingAlertKey? =
     event.permissionId?.takeIf(String::isNotBlank)?.let { PendingAlertKey(AlertSession(hostId, event.sessionId), it) }
 
 internal fun TimelineEvent.alertKind(): TaskAlertKind? = when {
-    isFailedOrCancelled() -> null
+    isTerminalFailureOrCancel() -> null
     type == Wire.PERMISSION_REQUEST -> if (alertData("interactionKind") == "ask_question") {
         TaskAlertKind.CHOICE
     } else {
@@ -35,12 +35,14 @@ private fun TimelineEvent.alertData(key: String): String? =
 
 private val unsuccessful = setOf(Wire.FAILED, "failed", "cancelled", "canceled")
 
-private fun TimelineEvent.isFailedOrCancelled(): Boolean =
-    type == Wire.ERROR || status?.lowercase() in unsuccessful || alertData("stopReason")?.lowercase() in unsuccessful
+private fun TimelineEvent.isTerminalFailureOrCancel(): Boolean =
+    (type == Wire.DONE || desktopFinished()) &&
+        (status?.lowercase() in unsuccessful || alertData("stopReason")?.lowercase() in unsuccessful)
 
 private fun TimelineEvent.desktopFinished(): Boolean =
-    engine == Wire.DESKTOP && type == Wire.STATUS_CHANGE && status == Wire.IDLE &&
-        alertData("previousRunState") == "RUN_STATE_RUNNING"
+    engine == Wire.DESKTOP && type == Wire.STATUS_CHANGE &&
+        alertData("previousRunState") == "RUN_STATE_RUNNING" &&
+        (alertData("runState")?.let { it == "RUN_STATE_IDLE" } ?: (status == Wire.IDLE))
 
 internal class CompletionAlerts {
     private val completedAt = mutableMapOf<AlertSession, Long>()
@@ -50,7 +52,7 @@ internal class CompletionAlerts {
         val event = update.event
         val session = AlertSession(update.hostId, event.sessionId)
         if (event.type == Wire.STATUS_CHANGE && event.status == Wire.RUNNING) interrupted.remove(session)
-        if (event.isFailedOrCancelled()) interrupted.add(session)
+        if (event.isTerminalFailureOrCancel()) interrupted.add(session)
         if (session in interrupted || event.alertKind() != TaskAlertKind.COMPLETION) return false
         completedAt.entries.removeAll { (_, time) -> nowMillis - time >= 5_000L }
         if (session in completedAt) return false

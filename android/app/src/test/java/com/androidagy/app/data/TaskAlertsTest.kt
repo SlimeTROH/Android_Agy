@@ -34,7 +34,7 @@ class TaskAlertsTest {
         assertNull(event(Wire.ERROR).alertKind())
         assertNull(event(Wire.DONE, Wire.FAILED).alertKind())
         assertNull(desktopFinish.copy(status = "failed").alertKind())
-        for (reason in listOf("cancelled", "canceled")) {
+        for (reason in listOf("cancelled", "canceled", "error", "failed")) {
             assertNull(event(Wire.DONE, Wire.IDLE, mapOf("stopReason" to reason)).alertKind())
             assertNull(desktopFinish.copy(data = details(
                 "previousRunState" to "RUN_STATE_RUNNING", "stopReason" to reason,
@@ -55,13 +55,33 @@ class TaskAlertsTest {
     }
 
     @Test
-    fun aDesktopErrorSuppressesFinishUntilANewRunStarts() {
-        val tracker = CompletionAlerts()
-        assertFalse(tracker.accept(HostEvent("host", event(Wire.ERROR)), 100))
-        assertFalse(tracker.accept(HostEvent("host", desktopFinish), 101))
-        assertFalse(tracker.accept(HostEvent("host", desktopFinish.copy(type = Wire.DONE)), 102))
-        assertFalse(tracker.accept(HostEvent("host", event(Wire.STATUS_CHANGE, Wire.RUNNING)), 103))
-        assertTrue(tracker.accept(HostEvent("host", desktopFinish), 104))
+    fun failedToolsAndTransientErrorsDoNotSuppressCleanCompletion() {
+        val intermediateEvents = listOf(event(Wire.TOOL_UPDATE, "failed"), event(Wire.ERROR, Wire.FAILED))
+        for (intermediate in intermediateEvents) {
+            val tracker = CompletionAlerts()
+            val done = event(Wire.DONE, Wire.IDLE)
+            assertFalse(tracker.accept(HostEvent("host", intermediate), 100))
+            assertEquals(TaskAlertKind.COMPLETION, done.alertKind())
+            assertTrue(tracker.accept(HostEvent("host", done), 101))
+        }
+    }
+
+    @Test
+    fun terminalFailureAndCancellationSuppressFinishUntilANewRunStarts() {
+        val terminalEvents = listOf(
+            event(Wire.DONE, Wire.FAILED),
+            event(Wire.DONE, Wire.IDLE, mapOf("stopReason" to "cancelled")),
+            desktopFinish.copy(status = Wire.FAILED, data = details(
+                "previousRunState" to "RUN_STATE_RUNNING", "runState" to "RUN_STATE_IDLE",
+            )),
+        )
+        for (terminal in terminalEvents) {
+            val tracker = CompletionAlerts()
+            assertFalse(tracker.accept(HostEvent("host", terminal), 100))
+            assertFalse(tracker.accept(HostEvent("host", desktopFinish), 101))
+            assertFalse(tracker.accept(HostEvent("host", event(Wire.STATUS_CHANGE, Wire.RUNNING)), 102))
+            assertTrue(tracker.accept(HostEvent("host", desktopFinish), 103))
+        }
     }
 
     private val desktopFinish = event(Wire.STATUS_CHANGE, Wire.IDLE, mapOf("previousRunState" to "RUN_STATE_RUNNING"))

@@ -34,14 +34,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import com.androidagy.app.data.network.SocketState
 import com.androidagy.app.data.repository.AlertSession
 import com.androidagy.app.data.repository.CompletionAlerts
 import com.androidagy.app.data.repository.HostRepository
 import com.androidagy.app.data.repository.PendingAlertKey
+import com.androidagy.app.data.repository.RepositoryState
 import com.androidagy.app.data.repository.TaskAlertKind
 import com.androidagy.app.data.repository.alertKey
 import com.androidagy.app.data.repository.alertKind
@@ -51,13 +52,17 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 private data class BannerAlert(
-    val kind: TaskAlertKind,
-    val session: AlertSession,
+    val kind: TaskAlertKind?,
+    val session: AlertSession?,
     val sessionTitle: String,
     val detail: String?,
     val arrivedAt: Long,
     val pendingKey: PendingAlertKey? = null,
 )
+
+private fun RepositoryState.bannerSessionTitle(session: AlertSession): String =
+    hostStates[session.hostId]?.sessions?.get(session.sessionId)?.summary?.title?.takeIf(String::isNotBlank)
+        ?: "会话 ${session.sessionId.take(8)}"
 
 @Composable
 internal fun TopAlertBanner(
@@ -67,6 +72,7 @@ internal fun TopAlertBanner(
     contentReady: Boolean,
     onOpenSession: (hostId: String, sessionId: String) -> Unit,
     modifier: Modifier = Modifier,
+    testTrigger: Int = 0,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val activeSession by rememberUpdatedState(
@@ -76,57 +82,67 @@ internal fun TopAlertBanner(
     val completions = remember(repository) { CompletionAlerts() }
     var alert by remember(repository) { mutableStateOf<BannerAlert?>(null) }
     var visible by remember(repository) { mutableStateOf(false) }
+    var shownTestTrigger by remember(repository) { mutableStateOf(0) }
 
     LaunchedEffect(repository, lifecycle, contentReady) {
         if (!contentReady) return@LaunchedEffect
+        seen += repository.state.value.pendingApprovals.mapNotNull { it.alertKey() }
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            // Initial and reconnect snapshots populate the approval list silently.
-            seen += repository.state.value.pendingApprovals.mapNotNull { it.alertKey() }
             launch {
-                repository.state.map { state -> state.pendingApprovals.mapNotNull { it.alertKey() }.toSet() }
+                repository.state.map { it.pendingApprovals }
                     .distinctUntilChanged().collect { pending ->
-                        alert?.pendingKey?.let { if (it !in pending) visible = false }
+                        alert?.pendingKey?.let { key ->
+                            if (pending.none { it.alertKey() == key }) visible = false
+                        }
+                        for (approval in pending) {
+                            val key = approval.alertKey() ?: continue
+                            if (!seen.add(key) || key.session == activeSession) continue
+                            val kind = approval.event.alertKind() ?: continue
+                            alert = BannerAlert(
+                                kind = kind,
+                                session = key.session,
+                                sessionTitle = repository.state.value.bannerSessionTitle(key.session),
+                                detail = approval.event.title?.takeIf(String::isNotBlank),
+                                arrivedAt = SystemClock.elapsedRealtime(),
+                                pendingKey = key,
+                            )
+                            visible = true
+                        }
                     }
             }
             repository.events.collect { update ->
-                val event = update.event
                 val now = SystemClock.elapsedRealtime()
-                val completion = completions.accept(update, now)
-                val kind = event.alertKind() ?: return@collect
-                val session = AlertSession(update.hostId, event.sessionId)
-                val state = repository.state.value
-                val host = state.hostStates[update.hostId] ?: return@collect
-                if (host.socketState != SocketState.CONNECTED) return@collect
-                val key = if (kind == TaskAlertKind.COMPLETION) {
-                    if (!completion || (visible && alert?.pendingKey != null)) return@collect
-                    null
-                } else {
-                    val id = event.permissionId?.takeIf(String::isNotBlank) ?: return@collect
-                    val pending = PendingAlertKey(session, id)
-                    if (!seen.add(pending) || session == activeSession ||
-                        state.pendingApprovals.none { it.alertKey() == pending }
-                    ) return@collect
-                    pending
-                }
+                if (!completions.accept(update, now)) return@collect
+                val session = AlertSession(update.hostId, update.event.sessionId)
                 alert = BannerAlert(
-                    kind = kind,
+                    kind = TaskAlertKind.COMPLETION,
                     session = session,
-                    sessionTitle = host.sessions[event.sessionId]?.summary?.title?.takeIf(String::isNotBlank)
-                        ?: "会话 ${event.sessionId.take(8)}",
-                    detail = event.title?.takeIf { kind != TaskAlertKind.COMPLETION && it.isNotBlank() },
+                    sessionTitle = repository.state.value.bannerSessionTitle(session),
+                    detail = null,
                     arrivedAt = now,
-                    pendingKey = key,
                 )
                 visible = true
             }
         }
+    }
+    LaunchedEffect(contentReady, testTrigger) {
+        if (!contentReady || testTrigger == 0 || testTrigger == shownTestTrigger) return@LaunchedEffect
+        shownTestTrigger = testTrigger
+        alert = BannerAlert(
+            kind = null,
+            session = null,
+            sessionTitle = "应用内顶部提醒已正常显示",
+            detail = null,
+            arrivedAt = SystemClock.elapsedRealtime(),
+        )
+        visible = true
     }
     LaunchedEffect(activeHostId, activeSessionId, alert) {
         val pendingSession = alert?.pendingKey?.session
         if (pendingSession != null && pendingSession == activeSession) visible = false
     }
     LaunchedEffect(alert, visible) {
-        if (visible && alert?.kind == TaskAlertKind.COMPLETION) {
+        if (visible && alert?.pendingKey == null) {
             delay(6_000L)
             visible = false
         }
@@ -134,7 +150,7 @@ internal fun TopAlertBanner(
 
     AnimatedVisibility(
         visible = visible,
-        modifier = modifier.statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp),
+        modifier = modifier.zIndex(10f).statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp),
         enter = slideInVertically { -it } + fadeIn(),
         exit = slideOutVertically { -it } + fadeOut(),
     ) {
@@ -150,10 +166,11 @@ internal fun TopAlertBanner(
                         TaskAlertKind.APPROVAL -> Icons.Rounded.NotificationsActive
                         TaskAlertKind.CHOICE -> Icons.Rounded.HelpOutline
                         TaskAlertKind.COMPLETION -> Icons.Rounded.CheckCircle
+                        null -> Icons.Rounded.NotificationsActive
                     }
                     Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Column(Modifier.weight(1f)) {
-                        Text(shown.kind.title, style = MaterialTheme.typography.titleMedium)
+                        Text(shown.kind?.title ?: "测试顶部提醒", style = MaterialTheme.typography.titleMedium)
                         Text(shown.sessionTitle, style = MaterialTheme.typography.bodyMedium,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         shown.detail?.takeIf { it != shown.sessionTitle }?.let {
@@ -164,10 +181,12 @@ internal fun TopAlertBanner(
                 }
                 Row(Modifier.align(Alignment.End)) {
                     TextButton(onClick = { visible = false }) { Text("关闭") }
-                    TextButton(onClick = {
-                        visible = false
-                        onOpenSession(shown.session.hostId, shown.session.sessionId)
-                    }) { Text("查看") }
+                    shown.session?.let { session ->
+                        TextButton(onClick = {
+                            visible = false
+                            onOpenSession(session.hostId, session.sessionId)
+                        }) { Text("查看") }
+                    }
                 }
             }
         }

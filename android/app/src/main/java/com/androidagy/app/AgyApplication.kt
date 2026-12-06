@@ -38,6 +38,7 @@ class AgyApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AgyMonitorService.prepareNotificationChannels(this)
         currentSettings.value = AppSettings(
             backgroundEnabled = preferences.getBoolean("monitor", false),
             theme = ThemeChoice.entries.firstOrNull { it.name == preferences.getString("theme", null) }

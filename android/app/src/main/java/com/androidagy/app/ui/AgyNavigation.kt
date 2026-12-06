@@ -9,6 +9,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,6 +76,7 @@ fun AgyNavigation(
     val errors = remember { mutableStateMapOf<String, String>() }
     val actions = remember { mutableStateMapOf<String, Boolean>() }
     var ready by remember { mutableStateOf(false) }
+    var testAlertTrigger by remember { mutableIntStateOf(0) }
     var diagnosticMessage by remember { mutableStateOf<String?>(null) }
 
     suspend fun attempt(key: String, failure: String, work: suspend () -> Unit): Boolean {
@@ -214,6 +216,7 @@ fun AgyNavigation(
                     onBackground = onBackground,
                     onTheme = onTheme,
                     onRequestNotifications = onRequestNotifications,
+                    onTestAlert = { testAlertTrigger++ },
                     onRefreshDiagnostics = activeId?.let { id ->
                         {
                             operation(SETTINGS, "诊断连接失败") {
@@ -354,6 +357,7 @@ fun AgyNavigation(
                     onBackground = onBackground,
                     onTheme = onTheme,
                     onRequestNotifications = onRequestNotifications,
+                    onTestAlert = { testAlertTrigger++ },
                     onRefreshDiagnostics = activeId?.let { id ->
                         {
                             operation(SETTINGS, "诊断连接失败") {
@@ -453,6 +457,7 @@ fun AgyNavigation(
             activeHostId = viewingSession?.arguments?.getString("hostId"),
             activeSessionId = viewingSession?.arguments?.getString("sessionId"),
             contentReady = ready,
+            testTrigger = testAlertTrigger,
             onOpenSession = { hostId, sessionId ->
                 operation(sessionKey(hostId, sessionId), "打开会话失败") {
                     repository.selectHost(hostId)
