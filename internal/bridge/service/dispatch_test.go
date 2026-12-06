@@ -92,22 +92,26 @@ func TestCreateUsesDesktopProjectForMatchingWorkspace(t *testing.T) {
 	for _, tc := range []struct {
 		name, cwd, mode, model, effort, wantModel, wantEffort string
 		approval                                              protocol.ApprovalPolicy
-		wantProject, wantCWD, wantMode, wantPolicy            string
+		wantProject, wantCWD, wantMode, wantPreset            string
 	}{
 		{name: "workspace-less", model: "model-high", wantModel: "model-high", wantEffort: "high", wantMode: "default"},
 		{name: "explicit workspace", cwd: cwd, mode: "turbo", model: "model-high", wantModel: "model-high",
 			wantProject: projectID, wantCWD: workspace, wantEffort: "high",
-			wantMode: "turbo", wantPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"},
+			wantMode: "turbo", wantPreset: "AGENT_PERMISSION_PRESET_TURBO"},
 		{name: "effort selects native variant", model: "model-low", effort: "HIGH", wantModel: "model-high",
 			wantEffort: "high", wantMode: "default"},
 		{name: "effort without a model", effort: "high", wantMode: "default"},
 		{name: "automatic approval uses turbo", approval: protocol.ApprovalAuto,
-			wantMode: "turbo", wantPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"},
+			wantMode: "turbo", wantPreset: "AGENT_PERMISSION_PRESET_TURBO"},
 		{name: "explicit mode overrides automatic approval", mode: "request-review", approval: protocol.ApprovalAuto,
-			wantMode: "request-review", wantPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"},
+			wantMode: "request-review", wantPreset: "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var creates, sends atomic.Int32
+			var creates, sends, presets atomic.Int32
+			var wantPresetCalls int32
+			if tc.wantPreset != "" {
+				wantPresetCalls = 1
+			}
 			client := newDesktopTestClient(t, t.TempDir(), func(w http.ResponseWriter, req *http.Request) {
 				switch req.URL.Path {
 				case testConversationService + "ListConversations":
@@ -133,13 +137,25 @@ func TestCreateUsesDesktopProjectForMatchingWorkspace(t *testing.T) {
 						nativeProject = "outside-of-project"
 					}
 					_, _ = fmt.Fprintf(w, `{"conversation":{"id":%q,"metadata":{"projectId":%q},"annotations":{"title":%q}}}`, id, nativeProject, title)
+				case testLanguageService + "UpdateConversationAnnotations":
+					if creates.Load() != 1 || sends.Load() != 0 {
+						t.Error("Desktop preset was not set between create and initial send")
+					}
+					if got := readDesktopPreset(t, req, id); got != tc.wantPreset {
+						t.Errorf("Desktop preset = %q, want %q", got, tc.wantPreset)
+					}
+					presets.Add(1)
+					_, _ = io.WriteString(w, `{}`)
 				case testLanguageService + "SendUserCascadeMessage":
+					if presets.Load() != wantPresetCalls {
+						t.Error("Desktop prompt sent before setting the requested preset")
+					}
 					sends.Add(1)
 					var requestedModel string
 					if tc.wantModel != "" {
 						requestedModel = "MODEL_TEST_HIGH"
 					}
-					assertDesktopPrompt(t, req, id, prompt, tc.wantPolicy, requestedModel)
+					assertDesktopPrompt(t, req, id, prompt, requestedModel)
 					_, _ = io.WriteString(w, `{}`)
 				default:
 					t.Errorf("unexpected Desktop request: %s", req.URL.Path)
@@ -167,6 +183,34 @@ func TestCreateUsesDesktopProjectForMatchingWorkspace(t *testing.T) {
 			assertACPDidNotStart(t, started)
 		})
 	}
+}
+
+func TestCreateKeepsDesktopSessionWhenPresetFails(t *testing.T) {
+	const id = "native-create-without-preset"
+	client := newDesktopTestClient(t, t.TempDir(), func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case testConversationService + "ListConversations":
+			_, _ = io.WriteString(w, `{"conversations":[]}`)
+		case testConversationService + "CreateConversation":
+			_, _ = fmt.Fprintf(w, `{"conversation":{"id":%q}}`, id)
+		case testLanguageService + "UpdateConversationAnnotations":
+			if got := readDesktopPreset(t, req, id); got != "AGENT_PERMISSION_PRESET_TURBO" {
+				t.Errorf("Desktop preset = %q, want Turbo", got)
+			}
+			http.Error(w, "permission preset unsupported", http.StatusBadRequest)
+		default:
+			t.Errorf("unexpected Desktop request: %s", req.URL.Path)
+			http.NotFound(w, req)
+		}
+	})
+	manager, started := newRoutingACPManager(t)
+	d := &daemon{desktop: client, acp: manager, pending: newEventQueue(io.Discard)}
+	input := protocol.SessionCreate{Mode: "turbo", Prompt: "Run this in Turbo"}
+	summary, err := d.create(t.Context(), protocol.Envelope{Data: protocol.JSON(input)})
+	if err != nil || summary.ID != id || summary.Mode == "turbo" || summary.InitialPromptError == "" {
+		t.Fatalf("Desktop create after preset error = %+v, %v", summary, err)
+	}
+	assertACPDidNotStart(t, started)
 }
 
 func TestCreateKeepsACPOverrides(t *testing.T) {
@@ -245,12 +289,25 @@ func TestCreateDoesNotUseACPWhenDesktopProjectLookupFails(t *testing.T) {
 	assertACPDidNotStart(t, started)
 }
 
-func assertDesktopPrompt(t *testing.T, req *http.Request, id, text, policy string, models ...string) {
+func readDesktopPreset(t *testing.T, req *http.Request, id string) string {
 	t.Helper()
-	var model string
-	if len(models) != 0 {
-		model = models[0]
+	var got struct {
+		ID               string            `json:"cascadeId"`
+		Annotations      map[string]string `json:"annotations"`
+		MergeAnnotations bool              `json:"mergeAnnotations"`
 	}
+	preset := ""
+	if err := json.NewDecoder(req.Body).Decode(&got); err != nil || got.ID != id ||
+		!got.MergeAnnotations || len(got.Annotations) != 1 {
+		t.Errorf("unexpected Desktop preset request: %+v, %v", got, err)
+	} else {
+		preset = got.Annotations["permissionPreset"]
+	}
+	return preset
+}
+
+func assertDesktopPrompt(t *testing.T, req *http.Request, id, text, model string) {
+	t.Helper()
 	var got struct {
 		ID    string `json:"cascadeId"`
 		Items []struct {
@@ -258,13 +315,7 @@ func assertDesktopPrompt(t *testing.T, req *http.Request, id, text, policy strin
 		} `json:"items"`
 		CascadeConfig *struct {
 			PlannerConfig struct {
-				ToolConfig *struct {
-					RunCommand struct {
-						AutoCommandConfig struct {
-							AutoExecutionPolicy string
-						}
-					}
-				}
+				ToolConfig     json.RawMessage
 				RequestedModel *struct {
 					Model string
 				}
@@ -275,28 +326,21 @@ func assertDesktopPrompt(t *testing.T, req *http.Request, id, text, policy strin
 		t.Errorf("unexpected Desktop prompt request: %+v, %v", got, err)
 		return
 	}
-	if policy == "" && model == "" {
+	if model == "" {
 		if got.CascadeConfig != nil {
 			t.Error("default Desktop options sent an explicit cascade config")
 		}
 		return
 	}
 	if got.CascadeConfig == nil {
-		t.Fatalf("Desktop cascade config missing for autoExecutionPolicy %q and requestedModel %q", policy, model)
+		t.Errorf("Desktop cascade config missing for requestedModel %q", model)
+		return
 	}
 	planner := got.CascadeConfig.PlannerConfig
-	if policy == "" {
-		if planner.ToolConfig != nil {
-			t.Errorf("default Desktop mode sent an explicit tool config: %+v", planner.ToolConfig)
-		}
-	} else if planner.ToolConfig == nil || planner.ToolConfig.RunCommand.AutoCommandConfig.AutoExecutionPolicy != policy {
-		t.Errorf("Desktop tool config = %+v, want autoExecutionPolicy %q", planner.ToolConfig, policy)
+	if len(planner.ToolConfig) != 0 {
+		t.Errorf("Desktop send should not override the annotated permission preset: %s", planner.ToolConfig)
 	}
-	if model == "" {
-		if planner.RequestedModel != nil {
-			t.Errorf("default Desktop model sent an explicit requested model: %+v", planner.RequestedModel)
-		}
-	} else if planner.RequestedModel == nil || planner.RequestedModel.Model != model {
+	if planner.RequestedModel == nil || planner.RequestedModel.Model != model {
 		t.Errorf("Desktop requested model = %+v, want %q", planner.RequestedModel, model)
 	}
 }

@@ -211,11 +211,13 @@ data class SessionUpdate(
 )
 
 @Serializable data class SessionSend(val text: String, val attachments: List<AttachmentRef> = emptyList())
-@Serializable data class SessionGet(val historyLimit: Int = 0)
+@Serializable data class SessionGet(val historyLimit: Int = 0, val beforeIndex: Int? = null)
 @Serializable data class SessionDetail(
     val session: SessionSummary,
     val history: List<TimelineEvent>,
     val historyTruncated: Boolean = false,
+    val hasMoreHistory: Boolean = false,
+    val nextBeforeIndex: Int? = null,
 )
 @Serializable data class SessionsList(
     val sessions: List<SessionSummary>,
@@ -284,7 +286,18 @@ data class SessionUpdate(
 @Serializable data class WorkspaceList(val workspaces: List<WorkspaceInfo>)
 @Serializable data class HostsList(val hosts: List<HostInfo>)
 @Serializable data class ApprovalPolicySet(val approvalPolicy: String)
-@Serializable data class PermissionRespond(val permissionId: String, val decision: String)
+@Serializable data class AskQuestionAnswer(
+    val question: String? = null,
+    val selectedOptionIds: List<String>? = null,
+    val writeInResponse: String? = null,
+    val skipped: Boolean = false,
+)
+@Serializable data class PermissionRespond(
+    val permissionId: String,
+    val decision: String,
+    val answers: List<AskQuestionAnswer>? = null,
+    val reason: String? = null,
+)
 
 @Serializable data class PairCreateRequest(val hostId: String, val hostName: String? = null)
 @Serializable data class PairCreateResponse(

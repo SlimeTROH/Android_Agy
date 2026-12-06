@@ -217,6 +217,52 @@ func TestDesktopProjectFallback(t *testing.T) {
 	}
 }
 
+func TestSetPermissionPreset(t *testing.T) {
+	for _, test := range []struct{ mode, preset string }{
+		{"request-review", "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"},
+		{"default", "AGENT_PERMISSION_PRESET_DEFAULT"},
+		{"auto", "AGENT_PERMISSION_PRESET_AUTO"},
+		{"turbo", "AGENT_PERMISSION_PRESET_TURBO"},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			client := New(t.TempDir())
+			var updated atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case conversationService + "ListConversations":
+					io.WriteString(w, `{"conversations":[]}`)
+				case languageService + "UpdateConversationAnnotations":
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("read preset request: %v", err)
+						return
+					}
+					assertBody(t, body, fmt.Sprintf(`{"cascadeId":"session","annotations":{"permissionPreset":%q},"mergeAnnotations":true}`, test.preset))
+					updated.Store(true)
+					io.WriteString(w, `{}`)
+				case conversationService + "GetConversation":
+					if !updated.Load() {
+						t.Error("conversation read before updating the preset")
+					}
+					fmt.Fprintf(w, `{"id":"session","annotations":{"title":"preserved","permissionPreset":%q}}`, test.preset)
+				default:
+					t.Errorf("unexpected Desktop route: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			writeHub(t, client, "hub_preset.json", server.URL, os.Getpid(), time.Now())
+			if err := client.SetPermissionPreset(t.Context(), "session", test.mode); err != nil {
+				t.Fatal(err)
+			}
+			summary, err := client.Get(t.Context(), "session")
+			if err != nil || summary.Mode != test.mode || summary.Title != "preserved" {
+				t.Fatalf("Desktop summary = %+v, %v", summary, err)
+			}
+		})
+	}
+}
+
 func TestDiscoveryRecoversFromRestart(t *testing.T) {
 	client := New(t.TempDir())
 	initial := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -98,6 +98,7 @@ internal fun SessionState.applyTimelineEvent(event: TimelineEvent): SessionState
     }
     val phaseChanged = !stale && (updated.status != existing.status || event.type == Wire.DONE)
     return copy(summary = updated, timeline = next.timeline, pending = next.pending,
+        rawHistory = rawHistory + event,
         recent = (recent + event).takeLast(256), revision = revision + 1L,
         liveUsage = if (phaseChanged) null else liveUsage)
 }

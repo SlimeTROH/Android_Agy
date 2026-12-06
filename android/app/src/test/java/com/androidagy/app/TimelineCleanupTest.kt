@@ -74,6 +74,15 @@ class TimelineCleanupTest {
     }
 
     @Test
+    fun hidesDesktopAttachmentPathsInWrappedAndAttachmentOnlyPrompts() {
+        val refs = "[附件: report.pdf] D:\\test workspace\\report.pdf\n[附件: notes.txt] /tmp/notes.txt"
+
+        assertEquals("Read these.", "<USER_REQUEST>\nRead these.\n\n$refs\n</USER_REQUEST>".cleanUserPrompt())
+        assertEquals("", "\n$refs".cleanUserPrompt())
+        assertEquals("[附件: report.pdf] unavailable", "[附件: report.pdf] unavailable".cleanUserPrompt())
+    }
+
+    @Test
     fun hidesUsageUpdatesAndUntitledStatusChanges() {
         assertFalse(event(Wire.USAGE_UPDATE, title = "Usage").isVisibleInTimeline())
         for (title in listOf(null, "", " \n ")) {

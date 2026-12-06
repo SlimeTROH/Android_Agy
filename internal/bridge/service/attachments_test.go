@@ -99,3 +99,38 @@ func TestAttachmentDownloaderUsesRelayMetadataAndConfinesPath(t *testing.T) {
 		t.Fatal("duplicate ID accepted")
 	}
 }
+
+func TestWorkspaceLessDesktopUploadsPreferExistingBrainDirectory(t *testing.T) {
+	home, state := t.TempDir(), t.TempDir()
+	downloader := newAttachmentDownloader("", identity{}, state)
+	downloader.desktopHome = home
+	summary := protocol.SessionSummary{ID: "desktop-session", Engine: protocol.EngineDesktop}
+	brain := filepath.Join(home, ".gemini", "antigravity", "brain")
+	session := filepath.Join(brain, summary.ID)
+	if err := os.MkdirAll(session, 0700); err != nil {
+		t.Fatal(err)
+	}
+	directory, err := downloader.directory(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := directory.Name(), filepath.Join(session, ".user_uploaded"); got != want {
+		t.Errorf("Desktop upload directory = %q, want %q", got, want)
+	}
+	if err := directory.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	summary.ID = "missing-session"
+	directory, err = downloader.directory(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directory.Close()
+	if got, want := directory.Name(), filepath.Join(state, "uploads", summary.ID); got != want {
+		t.Errorf("fallback upload directory = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(brain, summary.ID)); !os.IsNotExist(err) {
+		t.Fatalf("missing Desktop conversation directory was created: %v", err)
+	}
+}

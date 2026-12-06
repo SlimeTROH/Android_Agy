@@ -2,9 +2,11 @@ package com.androidagy.app.data
 
 import com.androidagy.app.data.network.RelayAddresses
 import com.androidagy.app.data.network.TlsPinning
+import com.androidagy.app.data.protocol.AskQuestionAnswer
 import com.androidagy.app.data.protocol.Envelope
 import com.androidagy.app.data.protocol.PairClaimRequest
 import com.androidagy.app.data.protocol.PairQrParser
+import com.androidagy.app.data.protocol.PermissionRespond
 import com.androidagy.app.data.protocol.ProtocolJson
 import com.androidagy.app.data.protocol.SessionSummary
 import com.androidagy.app.data.protocol.TimelineEvent
@@ -23,6 +25,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProtocolTest {
+    @Test
+    fun permissionResponsesCarryQuestionAnswersAndRemainCompatibleWithApprovals() {
+        val response = PermissionRespond("desktop:trajectory:7", Wire.ALLOW_ONCE, listOf(
+            AskQuestionAnswer(question = "Pick two", selectedOptionIds = listOf("a", "b"), writeInResponse = "Notes"),
+            AskQuestionAnswer(question = "Optional", skipped = true),
+        ), reason = "Context")
+        val encoded = ProtocolJson.encodeToString(response)
+        assertTrue(encoded.contains(""""selectedOptionIds":["a","b"]"""))
+        assertTrue(encoded.contains(""""skipped":true"""))
+        assertEquals(response, ProtocolJson.decodeFromString<PermissionRespond>(encoded))
+
+        val legacy = """{"permissionId":"old","decision":"deny"}"""
+        assertEquals(PermissionRespond("old", Wire.DENY), ProtocolJson.decodeFromString<PermissionRespond>(legacy))
+        assertEquals(legacy, ProtocolJson.encodeToString(PermissionRespond("old", Wire.DENY)))
+    }
+
     @Test
     fun envelopeParsesNewFieldsAndKeepsLongSequence() {
         val envelope = ProtocolJson.decodeFromString<Envelope>(

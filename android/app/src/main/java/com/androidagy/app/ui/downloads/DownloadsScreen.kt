@@ -1,6 +1,7 @@
 package com.androidagy.app.ui.downloads
 
 import android.os.Build
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,6 +49,7 @@ import com.androidagy.app.data.files.FileDownloadHelper
 import com.androidagy.app.data.files.FileDownloadManager
 import com.androidagy.app.data.protocol.AttachmentRef
 import com.androidagy.app.ui.attachments.attachmentSize
+import com.androidagy.app.ui.preview.FilePreviewDialog
 import java.io.File
 import java.io.IOException
 import java.time.Instant
@@ -94,10 +96,13 @@ internal fun DownloadsScreen(manager: FileDownloadManager, onBack: () -> Unit, o
     val snackbar = remember { SnackbarHostState() }
     val formatter = remember { DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault()) }
     var activeAction by remember { mutableStateOf<String?>(null) }
+    var previewId by remember { mutableStateOf<String?>(null) }
+    var previewMessage by remember { mutableStateOf<String?>(null) }
 
     fun fileAction(task: DownloadTask, perform: suspend (File, AttachmentRef) -> Unit) {
         if (activeAction != null) return
         activeAction = task.id
+        previewMessage = null
         scope.launch {
             try {
                 val file = task.localPath?.let(::File)?.takeIf { it.isFile } ?: throw IOException("本地文件已不存在")
@@ -105,11 +110,21 @@ internal fun DownloadsScreen(manager: FileDownloadManager, onBack: () -> Unit, o
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                snackbar.showSnackbar(error.message ?: "文件操作失败")
+                val message = error.message ?: "文件操作失败"
+                if (previewId == task.id) previewMessage = message else snackbar.showSnackbar(message)
             } finally {
                 activeAction = null
             }
         }
+    }
+
+    fun openPreview(task: DownloadTask) = fileAction(task) { _, _ -> previewId = task.id }
+
+    fun saveFile(task: DownloadTask) = fileAction(task) { file, ref ->
+        FileDownloadHelper.save(context, file, ref)
+        manager.markSavedToSystemDownloads(task.id)
+        val message = if (Build.VERSION.SDK_INT >= 29) "已保存到系统下载" else "已保存到应用下载目录"
+        if (previewId == task.id) previewMessage = message else snackbar.showSnackbar(message)
     }
 
     Scaffold(
@@ -140,7 +155,14 @@ internal fun DownloadsScreen(manager: FileDownloadManager, onBack: () -> Unit, o
                 groups.filter { it.second.isNotEmpty() }.forEach { (title, downloads) ->
                     item { Text(title, style = MaterialTheme.typography.titleSmall) }
                     items(downloads, key = { it.id }) { task ->
-                        Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                        val cardModifier = if (task.status == DownloadTaskStatus.COMPLETED) {
+                            Modifier.clickable(enabled = activeAction == null) { openPreview(task) }
+                        } else Modifier
+                        Surface(
+                            modifier = cardModifier,
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ) {
                             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(task.fileName, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.titleSmall)
@@ -155,18 +177,15 @@ internal fun DownloadsScreen(manager: FileDownloadManager, onBack: () -> Unit, o
                                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         val available = activeAction == null
                                         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            TextButton(enabled = available, onClick = { openPreview(task) }) { Text("预览") }
                                             TextButton(enabled = available, onClick = {
                                                 fileAction(task) { file, ref -> FileDownloadHelper.open(context, file, ref) }
-                                            }) { Text("打开") }
+                                            }) { Text("用其他应用打开") }
                                             TextButton(enabled = available, onClick = {
                                                 fileAction(task) { file, ref -> FileDownloadHelper.share(context, file, ref) }
                                             }) { Text("分享") }
                                             TextButton(enabled = available && !task.savedToSystemDownloads, onClick = {
-                                                fileAction(task) { file, ref ->
-                                                    FileDownloadHelper.save(context, file, ref)
-                                                    manager.markSavedToSystemDownloads(task.id)
-                                                    snackbar.showSnackbar(if (Build.VERSION.SDK_INT >= 29) "已保存到系统下载" else "已保存到应用下载目录")
-                                                }
+                                                saveFile(task)
                                             }) { Text(if (task.savedToSystemDownloads) "已保存" else "存到系统下载") }
                                             TextButton(enabled = available, onClick = { manager.remove(task.id) }) { Text("删除") }
                                         }
@@ -188,5 +207,21 @@ internal fun DownloadsScreen(manager: FileDownloadManager, onBack: () -> Unit, o
                 }
             }
         }
+    }
+    val preview = tasks.firstOrNull { it.id == previewId && it.status == DownloadTaskStatus.COMPLETED }
+    val file = preview?.localPath?.let(::File)
+    if (preview != null && file != null) {
+        FilePreviewDialog(
+            file = file,
+            attachment = preview.attachment(),
+            onDismiss = { previewId = null },
+            onOpen = { fileAction(preview) { source, ref -> FileDownloadHelper.open(context, source, ref) } },
+            onSave = if (preview.savedToSystemDownloads) null else ({ saveFile(preview) }),
+            onShare = { fileAction(preview) { source, ref -> FileDownloadHelper.share(context, source, ref) } },
+            actionsEnabled = activeAction == null,
+            status = {
+                previewMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            },
+        )
     }
 }

@@ -17,6 +17,9 @@ private val legacyAttachmentTail = Regex(
     """(?:^|(?:\r?\n){2})\s*AndroidAgy attachments \(saved on this PC\):\r?\n\s*\{.*\}\s*$""",
     RegexOption.DOT_MATCHES_ALL,
 )
+private val desktopAttachmentTail = Regex(
+    """(?:^|(?:\r?\n){2})\s*(?:\[附件: [^\r\n]+] (?:[A-Za-z]:[\\/]|\\\\|/)[^\r\n]+(?:\r?\n|$))+\s*$""",
+)
 
 internal fun String.cleanUserPrompt(): String {
     val open = "<USER_REQUEST>"
@@ -27,7 +30,7 @@ internal fun String.cleanUserPrompt(): String {
     } else {
         replace(userPromptMetadata, "")
     }
-    return prompt.replace(legacyAttachmentTail, "").trim()
+    return prompt.replace(legacyAttachmentTail, "").replace(desktopAttachmentTail, "").trim()
 }
 
 private fun TimelineEvent.promptText(): String =
@@ -36,6 +39,28 @@ private fun TimelineEvent.promptText(): String =
 private data class StepKey(val sessionId: String, val engine: String, val type: String, val index: Long)
 
 private fun TimelineEvent.stepKey(): StepKey? = stepIndex?.let { StepKey(sessionId, engine, type, it) }
+
+internal fun prependTimelineHistory(older: List<TimelineEvent>, newer: List<TimelineEvent>): List<TimelineEvent> {
+    val known = newer.toHashSet()
+    val steps = newer.mapNotNull(TimelineEvent::stepKey).toHashSet()
+    return older.filterNot { it in known || it.stepKey() in steps } + newer
+}
+
+internal fun earlierHistoryPrefix(
+    current: List<TimelineEvent>,
+    currentStart: Int,
+    latest: List<TimelineEvent>,
+    latestStart: Int?,
+): List<TimelineEvent> {
+    val anchor = latestStart?.minus(currentStart) ?: return emptyList()
+    if (anchor !in 1 until current.size) return emptyList()
+    val first = latest.firstOrNull() ?: return emptyList()
+    val matching = current[anchor]
+    if (matching == first || first.stepKey()?.let { it == matching.stepKey() } == true) {
+        return current.take(anchor)
+    }
+    return emptyList()
+}
 
 private fun TimelineEvent.duplicatesUserMessage(other: TimelineEvent, allowUntimedMirror: Boolean): Boolean {
     if (sessionId != other.sessionId) return false
@@ -89,6 +114,9 @@ object TimelineCoalescer {
         val items = state.timeline
         val step = event.stepKey()
         if (step != null && items.any { it.stepKey() == step }) return state
+        if (event.type == Wire.PERMISSION_REQUEST && event.permissionId != null &&
+            state.pending.any { it.sessionId == event.sessionId && it.permissionId == event.permissionId }
+        ) return state
         if (event.type == Wire.USER_MESSAGE) {
             val lastPrompt = items.lastOrNull { it.type == Wire.USER_MESSAGE && it.sessionId == event.sessionId }
             if (lastPrompt?.duplicatesUserMessage(event, allowUntimedMirror = true) == true) return state

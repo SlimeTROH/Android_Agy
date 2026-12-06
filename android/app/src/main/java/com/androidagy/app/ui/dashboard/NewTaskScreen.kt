@@ -64,6 +64,7 @@ import kotlinx.coroutines.launch
 
 private const val CustomWorkspace = "custom"
 private const val HostWorkspace = "host"
+private const val CliProjectId = "default-cli-project"
 
 private data class TaskOption(
     val id: String,
@@ -108,8 +109,11 @@ fun NewTaskScreen(
     online: Boolean = true,
 ) {
     var title by rememberSaveable { mutableStateOf("") }
-    var workspace by rememberSaveable(initialWorkspace) {
-        mutableStateOf(initialWorkspace ?: HostWorkspace)
+    val initialSelection = initialWorkspace?.takeUnless {
+        initialProjectId == CliProjectId || it == CliProjectId || it == "project:${Wire.DESKTOP}:$CliProjectId"
+    }
+    var workspace by rememberSaveable(initialSelection) {
+        mutableStateOf(initialSelection ?: HostWorkspace)
     }
     var customCwd by rememberSaveable { mutableStateOf("") }
     var model by rememberSaveable { mutableStateOf("") }
@@ -122,16 +126,16 @@ fun NewTaskScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val workspaceOptions = remember(workspaces, projects, initialWorkspace, initialProjectName, initialCwd, initialProjectId) {
+    val workspaceOptions = remember(workspaces, projects, initialSelection, initialProjectName, initialCwd, initialProjectId) {
         buildList {
             add(TaskOption(HostWorkspace, "无工作区（独立对话）"))
             val paths = workspaces.map { ProjectInfo(it.path, it.name, it.path, Wire.ACP) }
-            SessionProjects.groups(paths + projects, emptyList()).forEach { group ->
+            SessionProjects.groups(paths + projects.filterNot { it.id == CliProjectId }, emptyList()).forEach { group ->
                 val path = group.workspacePath
                 add(TaskOption(group.key, requireNotNull(group.project).name, path, path, group.projectIdForCreate))
             }
-            if (initialWorkspace != null && none { it.id == initialWorkspace }) {
-                add(TaskOption(initialWorkspace, initialProjectName ?: initialCwd ?: "所选项目",
+            if (initialSelection != null && none { it.id == initialSelection }) {
+                add(TaskOption(initialSelection, initialProjectName ?: initialCwd ?: "所选项目",
                     initialCwd, initialCwd, initialProjectId))
             }
             add(TaskOption(CustomWorkspace, "自定义绝对路径"))

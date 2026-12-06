@@ -25,6 +25,7 @@ import com.androidagy.app.data.protocol.HostStatus
 import com.androidagy.app.data.protocol.ModelList
 import com.androidagy.app.data.protocol.PairClaimRequest
 import com.androidagy.app.data.protocol.PairQrParser
+import com.androidagy.app.data.protocol.AskQuestionAnswer
 import com.androidagy.app.data.protocol.PermissionRespond
 import com.androidagy.app.data.protocol.ProjectInfo
 import com.androidagy.app.data.protocol.ProjectList
@@ -73,6 +74,12 @@ data class SessionState(
     val timeline: List<TimelineEvent> = emptyList(),
     val pending: List<TimelineEvent> = emptyList(),
     val historyTruncated: Boolean = false,
+    val hasMoreHistory: Boolean = false,
+    val nextBeforeIndex: Int? = null,
+    val loadingHistory: Boolean = false,
+    val loadingOlderHistory: Boolean = false,
+    internal val rawHistory: List<TimelineEvent> = emptyList(),
+    internal val historyVersion: Long = 0L,
     internal val recent: List<TimelineEvent> = emptyList(),
     internal val revision: Long = 0L,
     internal val liveUsage: UsageMetrics? = null,
@@ -288,25 +295,71 @@ class HostRepository(
         link.sessionLoadLocks.computeIfAbsent(sessionId) { Mutex() }.withLock {
             link.socket.trackSession(sessionId)
             val revision = _state.value.hostStates[link.profile.hostId]?.sessions?.get(sessionId)?.revision ?: 0L
-            val detail = link.socket.request<SessionDetail>(Wire.SESSIONS_GET, sessionId,
-                ProtocolJson.encodeToJsonElement(SessionGet(historyLimit = 100)))
-            updateSession(link, sessionId) { current ->
-                val merged = mergeTimelineHistory(detail.history, current.recent, current.revision, revision, afterGap)
-                val rebuilt = TimelineCoalescer.reduce(merged)
-                val summary = preferLatest(current.summary, detail.session)
-                val responded = detail.history.filter { it.type == Wire.PERMISSION_RESPONSE }.map(TimelineEvent::permissionId).toSet()
-                val pending = when {
-                    summary.status != Wire.RUNNING -> emptyList()
-                    afterGap -> rebuilt.pending
-                    else -> (rebuilt.pending + current.pending.filterNot { it.permissionId in responded })
-                        .distinctBy(TimelineEvent::permissionId)
+            updateSession(link, sessionId) { it.copy(loadingHistory = true) }
+            try {
+                val detail = link.socket.request<SessionDetail>(Wire.SESSIONS_GET, sessionId,
+                    ProtocolJson.encodeToJsonElement(SessionGet(historyLimit = 80)))
+                val cursor = detail.nextBeforeIndex
+                    ?.takeIf { it > 0 && (detail.hasMoreHistory || detail.historyTruncated) }
+                updateSession(link, sessionId) { current ->
+                    val prefix = earlierHistoryPrefix(
+                        current.rawHistory, current.nextBeforeIndex ?: 0, detail.history, cursor,
+                    )
+                    val history = prependTimelineHistory(prefix, detail.history)
+                    val merged = mergeTimelineHistory(history, current.recent, current.revision, revision, afterGap)
+                    val rebuilt = TimelineCoalescer.reduce(merged)
+                    val summary = preferLatest(current.summary, detail.session)
+                    val responded = detail.history.filter { it.type == Wire.PERMISSION_RESPONSE }.map(TimelineEvent::permissionId).toSet()
+                    val pending = when {
+                        summary.status != Wire.RUNNING -> emptyList()
+                        afterGap -> rebuilt.pending
+                        else -> (rebuilt.pending + current.pending.filterNot { it.permissionId in responded })
+                            .distinctBy(TimelineEvent::permissionId)
+                    }
+                    val next = if (prefix.isEmpty()) cursor else current.nextBeforeIndex
+                    current.withSummary(summary).copy(
+                        timeline = rebuilt.timeline, pending = pending, rawHistory = merged,
+                        historyVersion = current.historyVersion + 1L, nextBeforeIndex = next,
+                        hasMoreHistory = next != null,
+                        historyTruncated = if (prefix.isEmpty()) detail.historyTruncated else current.historyTruncated,
+                    )
                 }
-                current.withSummary(summary).copy(timeline = rebuilt.timeline, pending = pending,
-                    historyTruncated = detail.historyTruncated)
+                link.warmed.add(sessionId)
+                detail
+            } finally {
+                updateSession(link, sessionId) { it.copy(loadingHistory = false) }
             }
-            link.warmed.add(sessionId)
-            detail
         }
+
+    suspend fun loadOlderHistory(hostId: String, sessionId: String): Boolean {
+        val link = link(hostId)
+        val cursor = _state.value.hostStates[hostId]?.sessions?.get(sessionId)?.nextBeforeIndex ?: return false
+        return link.sessionLoadLocks.computeIfAbsent(sessionId) { Mutex() }.withLock {
+            val current = _state.value.hostStates[hostId]?.sessions?.get(sessionId)
+            if (current == null || !current.hasMoreHistory || current.nextBeforeIndex != cursor || current.loadingOlderHistory) {
+                return@withLock false
+            }
+            updateSession(link, sessionId) { it.copy(loadingOlderHistory = true) }
+            try {
+                val older = link.socket.request<SessionDetail>(Wire.SESSIONS_GET, sessionId,
+                    ProtocolJson.encodeToJsonElement(SessionGet(historyLimit = 80, beforeIndex = cursor)))
+                val next = older.nextBeforeIndex
+                    ?.takeIf { it in 1 until cursor && (older.hasMoreHistory || older.historyTruncated) }
+                updateSession(link, sessionId) { latest ->
+                    val raw = prependTimelineHistory(older.history, latest.rawHistory)
+                    val merged = mergeTimelineHistory(raw, latest.recent, latest.revision, latest.revision, false)
+                    latest.copy(
+                        rawHistory = merged, timeline = TimelineCoalescer.reduce(merged).timeline,
+                        historyVersion = latest.historyVersion + 1L, nextBeforeIndex = next, hasMoreHistory = next != null,
+                        historyTruncated = older.historyTruncated,
+                    )
+                }
+                older.history.isNotEmpty()
+            } finally {
+                updateSession(link, sessionId) { it.copy(loadingOlderHistory = false) }
+            }
+        }
+    }
 
     suspend fun listModels(hostId: String) = link(hostId).socket.request<ModelList>(Wire.MODELS_LIST).models
 
@@ -397,10 +450,17 @@ class HostRepository(
         return result
     }
 
-    suspend fun respondPermission(hostId: String, sessionId: String, permissionId: String, decision: String) {
+    suspend fun respondPermission(
+        hostId: String,
+        sessionId: String,
+        permissionId: String,
+        decision: String,
+        answers: List<AskQuestionAnswer>? = null,
+        reason: String? = null,
+    ) {
         val link = link(hostId)
         link.socket.requestData(Wire.PERMISSION_RESPOND, sessionId,
-            ProtocolJson.encodeToJsonElement(PermissionRespond(permissionId, decision)))
+            ProtocolJson.encodeToJsonElement(PermissionRespond(permissionId, decision, answers, reason)))
         updateSession(link, sessionId) { it.copy(pending = it.pending.filterNot { item -> item.permissionId == permissionId }) }
     }
 

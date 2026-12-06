@@ -56,7 +56,6 @@ type daemon struct {
 	attachments    *attachmentDownloader
 	errors         io.Writer
 	desktopCatalog sync.Map
-	desktopModes   sync.Map
 	desktopModels  sync.Map
 	turns          turnOwnership
 }
@@ -149,6 +148,7 @@ func Run(ctx context.Context, cfg Config) error {
 		attachments: newAttachmentDownloader(restURL, id, cfg.StateDir),
 		errors:      cfg.ErrorOutput,
 	}
+	d.attachments.desktopHome = cfg.DesktopHome
 	d.attachments.client.Transport = relayTransport
 	d.acp, err = acp.New(acp.Config{
 		Command: cfg.ACPCommand, HomeDir: cfg.ACPHome, AppDataDir: "antigravity", Stderr: cfg.ErrorOutput,

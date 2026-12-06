@@ -9,10 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/androidagy/androidagy/internal/bridge/engineprompt"
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
@@ -41,6 +41,8 @@ func TestDesktopAttachmentForwardingAndHistory(t *testing.T) {
 		switch r.URL.Path {
 		case conversationService + "ListConversations":
 			io.WriteString(w, `{"conversations":[{"id":"session","state":{"runState":"RUN_STATE_IDLE"}}]}`)
+		case languageService + "GetAvailableModels":
+			io.WriteString(w, `{"response":{"models":{"model-high":{"displayName":"High","model":"MODEL_DESKTOP_HIGH"}}}}`)
 		case languageService + "SendUserCascadeMessage":
 			var request nativeRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -71,8 +73,8 @@ func TestDesktopAttachmentForwardingAndHistory(t *testing.T) {
 	if got, want := request.Media[0], (nativeMedia{MimeType: "image/png", InlineData: []byte{1, 2, 3}, DisplayName: "upload.png"}); !reflect.DeepEqual(got, want) {
 		t.Errorf("native Desktop image = %+v, want %+v", got, want)
 	}
-	if got, want := request.Items[0].Text, engineprompt.WithAttachments("", attachments[1:]); got != want {
-		t.Fatalf("Desktop text = %q, want only the non-inline attachment marker %q", got, want)
+	if got, want := request.Items[0].Text, "[附件: report.pdf] "+attachments[1].LocalPath; got != want || strings.Contains(got, "AndroidAgy attachments") {
+		t.Fatalf("Desktop text = %q, want a clean non-inline attachment line %q", got, want)
 	}
 	if err := client.SendWithAttachments(ctx, "session", "", attachments[:1]); err != nil {
 		t.Fatal(err)
@@ -80,26 +82,10 @@ func TestDesktopAttachmentForwardingAndHistory(t *testing.T) {
 	if imageOnly := <-sent; len(imageOnly.Items) != 1 || imageOnly.Items[0].Text != "" || len(imageOnly.Media) != 1 {
 		t.Fatalf("image-only send should keep an empty text item: %+v", imageOnly)
 	}
-	for _, mode := range []struct{ name, policy string }{
-		{"request-review", "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"},
-		{"default", ""},
-		{"auto", "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO"},
-		{"turbo", "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"},
-	} {
-		t.Run(mode.name, func(t *testing.T) {
-			if err := client.SendWithAttachmentsAndMode(ctx, "session", "hello", nil, mode.name); err != nil {
-				t.Fatal(err)
-			}
-			got := string((<-sent).CascadeConfig)
-			var want string
-			if mode.policy != "" {
-				want = `{"plannerConfig":{"toolConfig":{"runCommand":{"autoCommandConfig":{"autoExecutionPolicy":"` + mode.policy + `"}}}}}`
-			}
-			if got != want {
-				t.Fatalf("Desktop cascadeConfig for %q = %q, want %q", mode.name, got, want)
-			}
-		})
+	if err := client.SendWithAttachmentsAndModel(ctx, "session", "hello", nil, "model-high"); err != nil {
+		t.Fatal(err)
 	}
+	assertBody(t, (<-sent).CascadeConfig, `{"plannerConfig":{"requestedModel":{"model":"MODEL_DESKTOP_HIGH"}}}`)
 	path, err := client.transcriptPath("session")
 	if err != nil {
 		t.Fatal(err)
@@ -124,8 +110,13 @@ func TestDesktopAttachmentForwardingAndHistory(t *testing.T) {
 	for _, event := range []protocol.TimelineEvent{events[0], history[0]} {
 		var data protocol.UserMessageData
 		if err := json.Unmarshal(event.Data, &data); err != nil || event.Text != "<USER_REQUEST></USER_REQUEST>" ||
-			len(data.Attachments) != 2 || data.Attachments[0] != attachments[1] {
+			len(data.Attachments) != 2 {
 			t.Fatalf("Desktop attachment timeline = %+v, %v", event, err)
+		}
+		file := data.Attachments[0]
+		if file.ID == "" || file.Name != "report.pdf" || file.Kind != protocol.AttachmentFile ||
+			file.MimeType != "application/pdf" || file.LocalPath != attachments[1].LocalPath || file.DownloadURL != "" {
+			t.Fatalf("Desktop transcript file metadata = %+v", file)
 		}
 		image := data.Attachments[1]
 		if image.ID == "" || image.Name != "upload.png" || image.Kind != protocol.AttachmentImage ||

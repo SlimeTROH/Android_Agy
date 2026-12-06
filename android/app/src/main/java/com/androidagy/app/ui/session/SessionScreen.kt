@@ -51,6 +51,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.SnackbarHost
@@ -68,6 +69,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -81,6 +83,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.androidagy.app.data.files.FileDownloadManager
+import com.androidagy.app.data.protocol.AskQuestionAnswer
 import com.androidagy.app.data.protocol.AttachmentRef
 import com.androidagy.app.data.protocol.CommandInfo
 import com.androidagy.app.data.protocol.FilesListResponse
@@ -116,13 +119,19 @@ fun SessionScreen(
     connected: Boolean,
     busy: Boolean,
     loadingConfiguration: Boolean,
+    loadingHistory: Boolean,
+    historyVersion: Long,
+    historyTruncated: Boolean,
+    hasMoreHistory: Boolean,
+    loadingOlderHistory: Boolean,
+    onLoadOlderHistory: suspend () -> Boolean,
     error: String?,
     onBack: () -> Unit,
     onRetry: () -> Unit,
     onSend: suspend (String, List<AttachmentRef>) -> Boolean,
     uploadAttachment: AttachmentUploader,
     onCancel: () -> Unit,
-    onPermissionDecision: (String, String) -> Unit,
+    onPermissionDecision: (String, String, List<AskQuestionAnswer>?, String?) -> Unit,
     loadModels: suspend () -> List<ModelInfo>,
     loadDesktopQuota: suspend () -> QuotaSummary,
     onUpdateConfig: suspend (SessionUpdate) -> Unit,
@@ -145,6 +154,7 @@ fun SessionScreen(
     val running = session?.status == Wire.RUNNING
     val visibleTimeline = remember(timeline) { timeline.filter { it.isVisibleInTimeline() } }
     val pending = pendingPermissions.firstOrNull { !it.permissionId.isNullOrBlank() }
+    val isAskQuestion = (pending?.data as? JsonObject).string("interactionKind") == "ask_question"
     var dismissedPermission by rememberSaveable(session?.id) { mutableStateOf<String?>(null) }
     val approvalVisible = pending != null && pending.permissionId != dismissedPermission
     val colors = MaterialTheme.colorScheme
@@ -279,10 +289,11 @@ fun SessionScreen(
             if (session != null) {
                 PromptComposer(
                     sessionId = session.id,
-                    canSend = canAct && !running,
+                    canSend = canAct && (!running || session.engine == Wire.DESKTOP),
                     placeholderText = when {
                         !connected -> "主机离线，恢复后可发送"
                         session.status == Wire.DELETED -> "会话已删除"
+                        running && session.engine == Wire.DESKTOP -> "任务运行中，可随时插队发消息…"
                         running -> "任务运行中…"
                         else -> "发消息，输入 / 查看指令"
                     },
@@ -307,7 +318,12 @@ fun SessionScreen(
                         Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("${pendingPermissions.size} 项工具调用待审批", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                        val pendingLabel = if (isAskQuestion) {
+                            "AI 正在等待你选择回复"
+                        } else {
+                            "${pendingPermissions.size} 项工具调用待审批"
+                        }
+                        Text(pendingLabel, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
                         TextButton(onClick = { dismissedPermission = null }) { Text("处理") }
                     }
                 }
@@ -317,10 +333,19 @@ fun SessionScreen(
                     sessionId = session?.id.orEmpty(),
                     timeline = visibleTimeline,
                     running = running,
+                    connected = connected,
+                    historyVersion = historyVersion,
+                    historyTruncated = historyTruncated,
+                    hasMoreHistory = hasMoreHistory,
+                    loadingOlderHistory = loadingOlderHistory,
+                    onLoadOlderHistory = onLoadOlderHistory,
                     modifier = Modifier.weight(1f),
                 ) { openFile(it, false) }
-                session == null && connected && error == null -> Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
-                    CircularProgressIndicator()
+                loadingHistory && error == null -> Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        CircularProgressIndicator()
+                        Text("正在加载历史记录…", style = MaterialTheme.typography.bodyMedium)
+                    }
                 }
                 else -> Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), Alignment.Center) {
                     Text(
@@ -340,13 +365,24 @@ fun SessionScreen(
 
     if (pending != null && approvalVisible) {
         val permissionId = requireNotNull(pending.permissionId)
-        PermissionSheet(
-            event = pending,
-            enabled = canAct,
-            error = error,
-            onDismiss = { dismissedPermission = permissionId },
-            onDecision = { decision -> onPermissionDecision(permissionId, decision) },
-        )
+        if (isAskQuestion) {
+            AskQuestionSheet(
+                event = pending,
+                enabled = canAct,
+                error = error,
+                onDismiss = { dismissedPermission = permissionId },
+                onSubmit = { answers -> onPermissionDecision(permissionId, Wire.ALLOW_ONCE, answers, null) },
+                onCancel = { onPermissionDecision(permissionId, Wire.DENY, null, null) },
+            )
+        } else {
+            PermissionSheet(
+                event = pending,
+                enabled = canAct,
+                error = error,
+                onDismiss = { dismissedPermission = permissionId },
+                onDecision = { decision, reason -> onPermissionDecision(permissionId, decision, null, reason) },
+            )
+        }
     } else if (session != null) {
         when (sheet) {
             SessionSheet.CONTROLS -> SessionControlsSheet(
@@ -412,11 +448,33 @@ internal fun SessionTag(
     }
 }
 
+internal fun timelineItemKeys(events: List<TimelineEvent>): List<String> {
+    val occurrences = mutableMapOf<String, Int>()
+    return events.asReversed().map { event ->
+        val identity = when {
+            event.toolCallId != null && (event.type == Wire.TOOL_CALL || event.type == Wire.TOOL_UPDATE) -> "tool:${event.toolCallId}"
+            event.permissionId != null -> "permission:${event.type}:${event.permissionId}"
+            event.stepIndex != null -> "step:${event.type}:${event.stepIndex}"
+            else -> "time:${event.type}:${event.timestamp.orEmpty()}:${event.toolCallId.orEmpty()}"
+        }
+        val base = "${event.engine}:$identity"
+        val occurrence = occurrences.getOrDefault(base, 0)
+        occurrences[base] = occurrence + 1
+        "$base:$occurrence"
+    }.asReversed()
+}
+
 @Composable
 private fun TimelineList(
     sessionId: String,
     timeline: List<TimelineEvent>,
     running: Boolean,
+    connected: Boolean,
+    historyVersion: Long,
+    historyTruncated: Boolean,
+    hasMoreHistory: Boolean,
+    loadingOlderHistory: Boolean,
+    onLoadOlderHistory: suspend () -> Boolean,
     modifier: Modifier = Modifier,
     onFile: (String) -> Unit,
 ) {
@@ -427,51 +485,41 @@ private fun TimelineList(
         derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 56 }
     }
 
-    // Track already-revealed character lengths per item so loaded history renders
-    // instantaneously while newly arriving live chunks stream smoothly at ~60fps.
-    var historySeeded by remember(sessionId) { mutableStateOf(false) }
-    val revealedLengths = remember(sessionId) { mutableStateMapOf<String, Int>() }
-
-    fun itemKey(chronologicalIndex: Int, item: TimelineEvent): String =
-        "$chronologicalIndex:${item.type}:${item.toolCallId.orEmpty()}"
-
-    if (!historySeeded && timeline.isNotEmpty()) {
-        timeline.forEachIndexed { idx, item ->
-            if (item.type == Wire.TEXT_DELTA || item.type == Wire.THOUGHT_DELTA) {
-                revealedLengths[itemKey(idx, item)] = item.bodyText().length
-            }
-        }
-        historySeeded = true
-    }
-
+    val itemKeys = remember(timeline) { timelineItemKeys(timeline) }
     val pendingStreamTargets = remember(timeline) {
         timeline.mapIndexedNotNull { idx, item ->
             if (item.type == Wire.TEXT_DELTA || item.type == Wire.THOUGHT_DELTA) {
                 val body = item.bodyText()
-                if (body.isNotEmpty()) Triple(itemKey(idx, item), body, idx == timeline.lastIndex) else null
+                if (body.isNotEmpty()) itemKeys[idx] to body else null
             } else null
         }
     }
+    // Rebuilt history is ready to read. Live events keep the same keys and grow
+    // the revealed lengths until the next snapshot or history page replaces them.
+    val revealedLengths = remember(sessionId, historyVersion) {
+        mutableStateMapOf<String, Int>().apply {
+            for ((key, body) in pendingStreamTargets) put(key, body.length)
+        }
+    }
 
-    val hasUnrevealed = pendingStreamTargets.any { (key, body, _) ->
+    val hasUnrevealed = pendingStreamTargets.any { (key, body) ->
         (revealedLengths[key] ?: 0) < body.length
     }
 
-    LaunchedEffect(sessionId, pendingStreamTargets) {
-        if (!historySeeded) return@LaunchedEffect
+    LaunchedEffect(sessionId, historyVersion, pendingStreamTargets) {
         var keepGoing = true
         while (keepGoing) {
             keepGoing = false
-            val unfinished = pendingStreamTargets.filter { (key, body, _) ->
+            val unfinished = pendingStreamTargets.filter { (key, body) ->
                 (revealedLengths[key] ?: 0) < body.length
             }
             if (unfinished.isEmpty()) break
             // Fast-complete any non-final backlog item if a newer live item has already arrived.
             for (i in 0 until unfinished.lastIndex) {
-                val (oldKey, oldBody, _) = unfinished[i]
+                val (oldKey, oldBody) = unfinished[i]
                 revealedLengths[oldKey] = oldBody.length
             }
-            val (activeKey, activeBody, _) = unfinished.last()
+            val (activeKey, activeBody) = unfinished.last()
             val shown = revealedLengths[activeKey] ?: 0
             val target = activeBody.length
             if (shown < target) {
@@ -496,7 +544,22 @@ private fun TimelineList(
         }
     }
 
-    val latestTailLength = pendingStreamTargets.lastOrNull()?.let { (key, _, _) -> revealedLengths[key] ?: 0 } ?: 0
+    val latestTailLength = pendingStreamTargets.lastOrNull()?.let { (key, _) -> revealedLengths[key] ?: 0 } ?: 0
+    val canLoadOlder = connected && hasMoreHistory && !loadingOlderHistory
+    val loadOlderAvailable by rememberUpdatedState(canLoadOlder)
+    val loadOlder by rememberUpdatedState(onLoadOlderHistory)
+    LaunchedEffect(listState, sessionId) {
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.maxOfOrNull { it.index } ?: -1
+            loadOlderAvailable && !nearLatest && lastVisible >= 0 && lastVisible >= layout.totalItemsCount - 3
+        }.collect { nearOldest ->
+            if (nearOldest) {
+                followsLatest = false
+                loadOlder()
+            }
+        }
+    }
 
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
@@ -522,10 +585,9 @@ private fun TimelineList(
             }
             itemsIndexed(
                 timeline.asReversed(),
-                key = { reversedIndex, item -> itemKey(timeline.lastIndex - reversedIndex, item) },
+                key = { reversedIndex, _ -> itemKeys[timeline.lastIndex - reversedIndex] },
             ) { reversedIndex, event ->
-                val chronologicalIndex = timeline.lastIndex - reversedIndex
-                val key = itemKey(chronologicalIndex, event)
+                val key = itemKeys[timeline.lastIndex - reversedIndex]
                 val streamable = event.type == Wire.TEXT_DELTA || event.type == Wire.THOUGHT_DELTA
                 val shown = if (streamable) (revealedLengths[key] ?: 0) else null
                 val fullLen = if (streamable) event.bodyText().length else 0
@@ -536,6 +598,29 @@ private fun TimelineList(
                     revealedLength = shown,
                     isStreaming = isActivelyRevealing,
                 )
+            }
+            item(key = "history-pagination-header") {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    when {
+                        loadingOlderHistory -> Row(
+                            Modifier.padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("正在加载更早记录…", style = MaterialTheme.typography.bodySmall)
+                        }
+                        hasMoreHistory -> TextButton(enabled = canLoadOlder, onClick = {
+                            followsLatest = false
+                            scope.launch { loadOlder() }
+                        }) { Text("向上滚动或点击加载更早记录") }
+                        else -> Text(
+                            if (historyTruncated) "主机未提供更早记录" else "— 已加载全部历史记录 —",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
             }
         }
         if (!nearLatest) {
@@ -734,9 +819,16 @@ private fun PermissionSheet(
     enabled: Boolean,
     error: String?,
     onDismiss: () -> Unit,
-    onDecision: (String) -> Unit,
+    onDecision: (String, String?) -> Unit,
 ) {
     val request = event.data as? JsonObject
+    val interactionKind = request.string("interactionKind")
+    val desktop = event.engine == Wire.DESKTOP
+    val resource = request?.get("resource") as? JsonObject
+    val target = resource.string("target")
+    val command = request.string("commandLine")
+    val path = request.string("absolutePathUri")
+    var denyReason by rememberSaveable(event.permissionId) { mutableStateOf("") }
     val tool = request?.get("toolCall") as? JsonObject
     val options = request?.get("options") as? JsonArray
     val rawInput = tool?.get("rawInput")?.takeUnless { it == JsonNull }
@@ -746,23 +838,38 @@ private fun PermissionSheet(
         if (block.string("type") == "diff") readDiff(null, block) else null
     }
     val supportsAllow = options == null || options.any { (it as? JsonObject).string("kind") == Wire.ALLOW_ONCE }
-    val supportsSession = rawInput != null && (tool.string("name") != null || tool.string("kind") != null)
+    val supportsSession = if (desktop) {
+        options == null || options.any { (it as? JsonObject).string("kind") == Wire.ALLOW_SESSION }
+    } else {
+        rawInput != null && (tool.string("name") != null || tool.string("kind") != null)
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState())
                 .padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("工具调用审批", style = MaterialTheme.typography.headlineSmall)
+            val heading = when (interactionKind) {
+                "file_permission" -> "文件访问权限"
+                "run_command" -> "运行命令审批"
+                else -> "工具调用审批"
+            }
+            Text(heading, style = MaterialTheme.typography.headlineSmall)
             Text(
                 event.title?.takeIf(String::isNotBlank) ?: tool.string("title") ?: tool.string("name") ?: "工具调用",
                 style = MaterialTheme.typography.titleMedium,
             )
-            arguments?.let { CodePanel("参数", it.displayText()) }
+            resource.string("action")?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            target?.let { CodePanel("访问目标", it) }
+            path?.let { CodePanel("文件路径", it) }
+            command?.let { CodePanel("命令", it) }
+            if (target == null && path == null && command == null) {
+                arguments?.let { CodePanel("参数", it.displayText()) }
+            }
             diffBlocks.forEach { DiffPanel(it) }
             if (error != null) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            if (supportsSession) {
+            if (!desktop && supportsSession) {
                 Text(
                     "本会话自动放行适用于参数完全相同的工具操作。",
                     style = MaterialTheme.typography.bodySmall,
@@ -770,17 +877,26 @@ private fun PermissionSheet(
                 )
             }
             Button(
-                onClick = { onDecision(Wire.ALLOW_ONCE) },
+                onClick = { onDecision(Wire.ALLOW_ONCE, null) },
                 enabled = enabled && supportsAllow,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("允许一次") }
             FilledTonalButton(
-                onClick = { onDecision(Wire.ALLOW_SESSION) },
+                onClick = { onDecision(Wire.ALLOW_SESSION, null) },
                 enabled = enabled && supportsAllow && supportsSession,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("本会话自动放行") }
+            ) { Text(if (desktop) "本会话允许" else "本会话自动放行") }
+            if (interactionKind == "permission") {
+                OutlinedTextField(
+                    value = denyReason,
+                    onValueChange = { denyReason = it },
+                    label = { Text("拒绝原因（可选）") },
+                    enabled = enabled,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             OutlinedButton(
-                onClick = { onDecision(Wire.DENY) },
+                onClick = { onDecision(Wire.DENY, denyReason.takeIf(String::isNotBlank)) },
                 enabled = enabled,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("拒绝", color = if (enabled) MaterialTheme.colorScheme.error else Color.Unspecified) }

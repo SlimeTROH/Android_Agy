@@ -21,6 +21,10 @@ type unifiedSession struct {
 }
 
 func (d *daemon) lookupSession(ctx context.Context, id string) (unifiedSession, error) {
+	return d.lookupSessionWithDiscovery(ctx, id, true)
+}
+
+func (d *daemon) lookupSessionWithDiscovery(ctx context.Context, id string, discoverACP bool) (unifiedSession, error) {
 	var current unifiedSession
 	var acpErr error
 	current.acp, acpErr = d.acp.Get(id)
@@ -43,7 +47,7 @@ func (d *daemon) lookupSession(ctx context.Context, id string) (unifiedSession, 
 	if errors.Is(current.desktopErr, desktop.ErrInvalidInput) {
 		return current, current.desktopErr
 	}
-	if d.desktop.Health(ctx) == nil {
+	if !discoverACP || d.desktop.Health(ctx) == nil {
 		return current, current.desktopErr
 	}
 	discovered, err := d.acp.DiscoverSessions(ctx)
@@ -63,13 +67,6 @@ func (d *daemon) cachedDesktop(id string) protocol.SessionSummary {
 		return row.(protocol.SessionSummary)
 	}
 	return protocol.SessionSummary{}
-}
-
-func (d *daemon) desktopMode(id string) string {
-	if mode, ok := d.desktopModes.Load(id); ok {
-		return mode.(string)
-	}
-	return ""
 }
 
 type desktopModelOverride struct {
@@ -92,9 +89,7 @@ func (d *daemon) mergeSession(desktopRow, acpRow protocol.SessionSummary) protoc
 		desktopRow.ProjectPath = desktopRow.CWD
 	}
 	if acpRow.ID == "" {
-		if mode := d.desktopMode(desktopRow.ID); mode != "" {
-			desktopRow.Mode = mode
-		} else if desktopRow.Mode == "" {
+		if desktopRow.Mode == "" {
 			desktopRow.Mode = "default"
 		}
 		desktopRow.AvailableModes = desktop.AvailableModes()
@@ -259,17 +254,21 @@ func (d *daemon) ensureSession(ctx context.Context, current unifiedSession) (pro
 	return d.acp.EnsureLoaded(ctx, hint.ID, cwd, hint)
 }
 
-func (d *daemon) getSession(ctx context.Context, current unifiedSession, limit int, desktopRunning bool) (protocol.SessionDetail, error) {
+func (d *daemon) getSession(ctx context.Context, current unifiedSession, limit int, desktopRunning bool, before *int) (protocol.SessionDetail, error) {
 	summary := d.mergeSession(current.desktop, current.acp)
 	if current.desktop.ID != "" && current.acp.ID == "" {
-		history, err := d.desktop.History(summary.ID, limit)
+		history, hasMore, start, err := d.desktop.HistoryPageContext(ctx, summary.ID, limit, before)
 		if err != nil {
 			return protocol.SessionDetail{}, err
 		}
 		d.fillContextWindow(ctx, &summary)
-		return sessionDetail(summary, history), nil
+		baseIndex := 0
+		if start != nil {
+			baseIndex = *start
+		}
+		return sessionDetailWithPending(summary, history, hasMore, baseIndex, d.pendingDesktopInteractions(ctx, current.desktop, before)), nil
 	}
-	if !desktopRunning {
+	if before == nil && !desktopRunning {
 		loaded, err := d.ensureSession(ctx, current)
 		if err == nil {
 			current.acp = loaded
@@ -278,15 +277,20 @@ func (d *daemon) getSession(ctx context.Context, current unifiedSession, limit i
 			return protocol.SessionDetail{}, err
 		}
 	}
-	desktopHistory, err := d.desktop.History(summary.ID, limit)
-	if err != nil && current.desktop.ID != "" {
-		return protocol.SessionDetail{}, err
+	var desktopHistory []protocol.TimelineEvent
+	if current.desktop.ID != "" {
+		var err error
+		desktopHistory, err = d.desktop.HistoryEvents(ctx, summary.ID)
+		if err != nil {
+			return protocol.SessionDetail{}, err
+		}
 	}
-	acpHistory := d.acp.CachedHistory(summary.ID, limit)
+	const historyWindow = 1000 // Larger than the ACP manager's entire cache.
+	acpHistory := d.acp.CachedHistory(summary.ID, historyWindow)
 	// Prefer the native transcript plus cached ACP turns. Loading a replay
 	// replaces that cache with untimed events, including unflushed live turns.
-	if len(desktopHistory) == 0 && !desktopRunning && !d.acp.IsRunning(summary.ID) && d.acp.IsLoaded(summary.ID) {
-		loadedHistory, err := d.acp.History(ctx, summary.ID, limit)
+	if before == nil && len(desktopHistory) == 0 && !desktopRunning && !d.acp.IsRunning(summary.ID) && d.acp.IsLoaded(summary.ID) {
+		loadedHistory, err := d.acp.History(ctx, summary.ID, historyWindow)
 		if err == nil {
 			acpHistory = loadedHistory
 		} else if len(acpHistory) == 0 {
@@ -294,7 +298,22 @@ func (d *daemon) getSession(ctx context.Context, current unifiedSession, limit i
 		}
 	}
 	d.fillContextWindow(ctx, &summary)
-	return sessionDetail(summary, mergeSessionHistory(desktopHistory, acpHistory, limit)), nil
+	history := mergeSessionHistory(desktopHistory, acpHistory, 0)
+	end := len(history)
+	if before != nil {
+		end = min(max(0, *before), end)
+	}
+	start := max(0, end-limit)
+	return sessionDetailWithPending(summary, history[start:end], start > 0, start, d.pendingDesktopInteractions(ctx, current.desktop, before)), nil
+}
+
+func (d *daemon) pendingDesktopInteractions(ctx context.Context, session protocol.SessionSummary, before *int) []protocol.TimelineEvent {
+	if before == nil && session.ID != "" && session.Status == protocol.StatusRunning {
+		if pending, err := d.desktop.PendingInteractions(ctx, session.ID); err == nil {
+			return pending
+		}
+	}
+	return nil
 }
 
 func (d *daemon) update(ctx context.Context, current unifiedSession, input protocol.SessionUpdate, desktopRunning bool) (protocol.SessionSummary, error) {
@@ -362,6 +381,18 @@ func (d *daemon) updateDesktop(ctx context.Context, native, summary protocol.Ses
 	if input.ApprovalPolicy != nil && !input.ApprovalPolicy.Valid() {
 		return summary, failure(protocol.CodeBadRequest, "invalid approval policy")
 	}
+	var mode string
+	if input.Mode != nil {
+		mode = *input.Mode
+		if mode == "" {
+			mode = "default"
+		}
+	} else if input.ApprovalPolicy != nil {
+		mode = "default"
+		if *input.ApprovalPolicy == protocol.ApprovalAuto {
+			mode = "turbo"
+		}
+	}
 	if input.Title != nil || input.Archived != nil {
 		metadata := protocol.SessionUpdate{Title: input.Title, Archived: input.Archived}
 		updated, err := d.desktop.Update(ctx, native.ID, metadata)
@@ -369,6 +400,13 @@ func (d *daemon) updateDesktop(ctx context.Context, native, summary protocol.Ses
 			return summary, err
 		}
 		native = updated
+		d.desktopCatalog.Store(native.ID, native)
+	}
+	if mode != "" {
+		if err := d.desktop.SetPermissionPreset(ctx, native.ID, mode); err != nil {
+			return d.mergeSession(native, protocol.SessionSummary{}), err
+		}
+		native.Mode = mode
 		d.desktopCatalog.Store(native.ID, native)
 	}
 	if input.Model != nil || input.Effort != nil {
@@ -385,19 +423,6 @@ func (d *daemon) updateDesktop(ctx context.Context, native, summary protocol.Ses
 		} else {
 			d.desktopModels.Store(native.ID, desktopModelOverride{model: model, effort: resolvedEffort})
 		}
-	}
-	if input.Mode != nil {
-		mode := *input.Mode
-		if mode == "" {
-			mode = "default"
-		}
-		d.desktopModes.Store(native.ID, mode)
-	} else if input.ApprovalPolicy != nil {
-		mode := "default"
-		if *input.ApprovalPolicy == protocol.ApprovalAuto {
-			mode = "turbo"
-		}
-		d.desktopModes.Store(native.ID, mode)
 	}
 	summary = d.mergeSession(native, protocol.SessionSummary{})
 	summary.UpdatedAt = time.Now().UTC()
@@ -419,9 +444,6 @@ func acpModeOverride(mode string) (string, protocol.ApprovalPolicy, bool) {
 func (d *daemon) send(ctx context.Context, current unifiedSession, text string, refs []protocol.AttachmentRef) error {
 	summary := d.mergeSession(current.desktop, current.acp)
 	acpRunning := d.acp.IsRunning(summary.ID)
-	if current.desktop.Status == protocol.StatusRunning && !acpRunning {
-		return failure(protocol.CodeBusy, "session is running in Antigravity Desktop")
-	}
 	if acpRunning {
 		return acp.ErrBusy
 	}
@@ -432,6 +454,9 @@ func (d *daemon) send(ctx context.Context, current unifiedSession, text string, 
 		if d.desktop.Health(ctx) == nil {
 			return current.desktopErr
 		}
+	}
+	if current.desktop.Status == protocol.StatusRunning {
+		return failure(protocol.CodeBusy, "session is running in Antigravity Desktop")
 	}
 	loaded, err := d.ensureSession(ctx, current)
 	if err != nil {
@@ -466,7 +491,7 @@ func (d *daemon) sendDesktop(ctx context.Context, summary protocol.SessionSummar
 	if err != nil {
 		return err
 	}
-	return d.desktop.SendWithAttachmentsAndOptions(ctx, summary.ID, text, saved, d.desktopMode(summary.ID), d.desktopModel(summary.ID).model.ID)
+	return d.desktop.SendWithAttachmentsAndModel(ctx, summary.ID, text, saved, d.desktopModel(summary.ID).model.ID)
 }
 
 func (d *daemon) deleteSession(ctx context.Context, current unifiedSession, id string, running bool) error {
@@ -485,7 +510,6 @@ func (d *daemon) deleteSession(ctx context.Context, current unifiedSession, id s
 		}
 		d.desktopCatalog.Delete(id)
 	}
-	d.desktopModes.Delete(id)
 	d.desktopModels.Delete(id)
 	d.turns.mu.Lock()
 	delete(d.turns.state, id)

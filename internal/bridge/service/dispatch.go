@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -255,7 +256,13 @@ func (d *daemon) createDesktop(ctx context.Context, input protocol.SessionCreate
 		mode = "turbo"
 	}
 	if mode != "" {
-		d.desktopModes.Store(native.ID, mode)
+		if err := d.desktop.SetPermissionPreset(ctx, native.ID, mode); err != nil {
+			// The Desktop conversation already exists. Do not send a turn with
+			// a different preset or make a failed create encourage duplicates.
+			native.InitialPromptError = fmt.Sprintf("set Desktop execution mode: %v", err)
+		} else {
+			native.Mode = mode
+		}
 	}
 	if model.ID != "" {
 		d.desktopModels.Store(native.ID, desktopModelOverride{model: model, effort: effort})
@@ -263,7 +270,7 @@ func (d *daemon) createDesktop(ctx context.Context, input protocol.SessionCreate
 	native = d.mergeSession(native, protocol.SessionSummary{})
 	d.desktopCatalog.Store(native.ID, native)
 	d.publishSummary(native)
-	if strings.TrimSpace(input.Prompt) != "" || len(input.Attachments) != 0 {
+	if native.InitialPromptError == "" && (strings.TrimSpace(input.Prompt) != "" || len(input.Attachments) != 0) {
 		if err := d.send(ctx, unifiedSession{desktop: native}, input.Prompt, input.Attachments); err != nil {
 			native.InitialPromptError = err.Error()
 		}
@@ -281,16 +288,12 @@ func (d *daemon) sessionCommand(ctx context.Context, request protocol.Envelope) 
 		if input.PermissionID == "" {
 			return nil, failure(protocol.CodeBadRequest, "permissionId is required")
 		}
+		if strings.HasPrefix(input.PermissionID, "desktop:") {
+			return struct{}{}, d.desktop.RespondInteraction(ctx, id, input)
+		}
 		return struct{}{}, d.acp.Respond(id, input.PermissionID, input.Decision)
 	}
-	current, err := d.lookupSession(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	acpRunning := d.acp.IsRunning(id)
-	desktopRunning := current.desktop.Status == protocol.StatusRunning && !acpRunning
-	switch request.Method {
-	case protocol.MethodSessionsGet, protocol.MethodSessionsWatch:
+	if request.Method == protocol.MethodSessionsGet || request.Method == protocol.MethodSessionsWatch {
 		var input protocol.SessionGet
 		if err := payload(request, &input); err != nil {
 			return nil, err
@@ -301,7 +304,20 @@ func (d *daemon) sessionCommand(ctx context.Context, request protocol.Envelope) 
 		if input.HistoryLimit == 0 {
 			input.HistoryLimit = 100
 		}
-		return d.getSession(ctx, current, input.HistoryLimit, desktopRunning)
+		current, err := d.lookupSessionWithDiscovery(ctx, id, input.BeforeIndex == nil)
+		if err != nil {
+			return nil, err
+		}
+		desktopRunning := current.desktop.Status == protocol.StatusRunning && !d.acp.IsRunning(id)
+		return d.getSession(ctx, current, input.HistoryLimit, desktopRunning, input.BeforeIndex)
+	}
+	current, err := d.lookupSession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	acpRunning := d.acp.IsRunning(id)
+	desktopRunning := current.desktop.Status == protocol.StatusRunning && !acpRunning
+	switch request.Method {
 	case protocol.MethodSessionsSend:
 		var input protocol.SessionSend
 		if err := payload(request, &input); err != nil {
@@ -341,23 +357,55 @@ func (d *daemon) sessionCommand(ctx context.Context, request protocol.Envelope) 
 	}
 }
 
-func sessionDetail(summary protocol.SessionSummary, history []protocol.TimelineEvent) protocol.SessionDetail {
+func sessionDetail(summary protocol.SessionSummary, history []protocol.TimelineEvent, hasEarlier bool, baseIndex int) protocol.SessionDetail {
+	return sessionDetailWithPending(summary, history, hasEarlier, baseIndex, nil)
+}
+
+func sessionDetailWithPending(summary protocol.SessionSummary, history []protocol.TimelineEvent, hasEarlier bool, baseIndex int, pending []protocol.TimelineEvent) protocol.SessionDetail {
 	const overhead = 4096
 	remaining := protocol.MaxFrameBytes - len(protocol.JSON(summary)) - overhead
+	if remaining < overhead {
+		summary = protocol.SessionSummary{ID: summary.ID, Engine: summary.Engine, Status: summary.Status,
+			CreatedAt: summary.CreatedAt, UpdatedAt: summary.UpdatedAt}
+		remaining = protocol.MaxFrameBytes - len(protocol.JSON(summary)) - overhead
+	}
+	var prompts []protocol.TimelineEvent
+	reserve := 0
+	if len(history) > 0 {
+		reserve = overhead
+	}
+	for _, event := range pending {
+		event, encoded := boundedTimeline(event)
+		if cost := len(encoded) + 1; cost <= remaining-reserve {
+			prompts = append(prompts, event)
+			remaining -= cost
+		}
+	}
 	start := len(history)
+	page := make([]protocol.TimelineEvent, 0, len(history)+len(prompts))
 	for start > 0 {
 		event, encoded := boundedTimeline(history[start-1])
 		cost := len(encoded) + 1
 		if cost > remaining {
-			break
+			if len(page) > 0 {
+				break
+			}
+			event = protocol.TimelineEvent{
+				Type: protocol.EventError, SessionID: summary.ID, Engine: summary.Engine,
+				Timestamp: event.Timestamp, StepIndex: event.StepIndex, ErrorCode: protocol.CodePayloadTooLarge,
+				Text: "timeline event exceeds the WebSocket history frame limit",
+			}
+			cost = len(protocol.JSON(event)) + 1
 		}
-		history[start-1] = event
+		page = append(page, event)
 		remaining -= cost
 		start--
 	}
-	result := protocol.SessionDetail{Session: summary, History: history[start:], HistoryTruncated: start != 0}
-	if result.History == nil {
-		result.History = []protocol.TimelineEvent{}
+	slices.Reverse(page)
+	result := protocol.SessionDetail{Session: summary, History: append(page, prompts...)}
+	if hasEarlier || start > 0 {
+		next := baseIndex + start
+		result.HistoryTruncated, result.HasMoreHistory, result.NextBeforeIndex = true, true, &next
 	}
 	return result
 }

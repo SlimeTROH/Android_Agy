@@ -132,19 +132,32 @@ func TestNativeDesktopSessionReadsAndSendsWithoutACP(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gets, sends atomic.Int32
+	var reviewed, running atomic.Bool
 	client := newDesktopTestClient(t, home, func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case testConversationService + "ListConversations":
 			_, _ = io.WriteString(w, `{"conversations":[]}`)
 		case testConversationService + "GetConversation":
 			gets.Add(1)
-			_, _ = io.WriteString(w, `{"id":"native-followup","annotations":{"title":"Desktop task"}}`)
-		case testLanguageService + "SendUserCascadeMessage":
-			var policy string
-			if sends.Add(1) == 2 {
-				policy = "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"
+			preset, runState := "AGENT_PERMISSION_PRESET_DEFAULT", "RUN_STATE_IDLE"
+			if reviewed.Load() {
+				preset = "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
 			}
-			assertDesktopPrompt(t, req, id, followup, policy)
+			if running.Load() {
+				runState = "RUN_STATE_RUNNING"
+			}
+			_, _ = fmt.Fprintf(w, `{"id":%q,"annotations":{"title":"Desktop task","permissionPreset":%q},"state":{"runState":%q}}`, id, preset, runState)
+		case testLanguageService + "UpdateConversationAnnotations":
+			if got := readDesktopPreset(t, req, id); got != "AGENT_PERMISSION_PRESET_REQUEST_REVIEW" {
+				t.Errorf("Desktop preset = %q, want Request Review", got)
+			}
+			reviewed.Store(true)
+			_, _ = io.WriteString(w, `{}`)
+		case testLanguageService + "GetCascadeTrajectory":
+			_, _ = io.WriteString(w, `{"trajectory":{"trajectoryId":"native-followup","steps":[]}}`)
+		case testLanguageService + "SendUserCascadeMessage":
+			sends.Add(1)
+			assertDesktopPrompt(t, req, id, followup, "")
 			_, _ = io.WriteString(w, `{}`)
 		default:
 			t.Errorf("unexpected Desktop request: %s", req.URL.Path)
@@ -175,12 +188,14 @@ func TestNativeDesktopSessionReadsAndSendsWithoutACP(t *testing.T) {
 	if event, ok := d.pending.pop(); !ok || event.Method != protocol.MethodSessionStatus || event.SessionID != id {
 		t.Fatalf("Desktop mode update missing from catalog events: %+v", event)
 	}
+	running.Store(true)
 	if _, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsSend, SessionID: id,
 		Data: protocol.JSON(protocol.SessionSend{Text: followup})}); err != nil || sends.Load() != 2 {
-		t.Fatalf("native session send with changed mode = %v; Desktop sends=%d", err, sends.Load())
+		t.Fatalf("native session mid-run send = %v; Desktop sends=%d", err, sends.Load())
 	}
 	result, err = d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodSessionsGet, SessionID: id})
-	if detail, ok := result.(protocol.SessionDetail); err != nil || !ok || detail.Session.Mode != mode {
+	if detail, ok := result.(protocol.SessionDetail); err != nil || !ok || detail.Session.Mode != mode ||
+		detail.Session.Status != protocol.StatusRunning {
 		t.Fatalf("native session lost updated mode: %+v, %v", result, err)
 	}
 	assertACPDidNotStart(t, started)
@@ -192,6 +207,8 @@ func TestNativeDesktopSessionUpdatesControlsWithoutACP(t *testing.T) {
 	home := t.TempDir()
 	var metadataUpdated atomic.Bool
 	var sends atomic.Int32
+	var preset atomic.Value
+	preset.Store("AGENT_PERMISSION_PRESET_DEFAULT")
 	client := newDesktopTestClient(t, home, func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case testConversationService + "ListConversations":
@@ -201,7 +218,7 @@ func TestNativeDesktopSessionUpdatesControlsWithoutACP(t *testing.T) {
 			if metadataUpdated.Load() {
 				name, archived = title, true
 			}
-			_, _ = fmt.Fprintf(w, `{"id":%q,"annotations":{"title":%q,"archived":%t}}`, id, name, archived)
+			_, _ = fmt.Fprintf(w, `{"id":%q,"annotations":{"title":%q,"archived":%t,"permissionPreset":%q}}`, id, name, archived, preset.Load())
 		case testConversationService + "UpdateConversation":
 			var got struct {
 				ID          string `json:"conversationId"`
@@ -214,15 +231,23 @@ func TestNativeDesktopSessionUpdatesControlsWithoutACP(t *testing.T) {
 				t.Errorf("unexpected Desktop metadata update: %+v, %v", got, err)
 			}
 			metadataUpdated.Store(true)
-			_, _ = fmt.Fprintf(w, `{"id":%q,"annotations":{"title":%q,"archived":true}}`, id, title)
+			_, _ = fmt.Fprintf(w, `{"id":%q,"annotations":{"title":%q,"archived":true,"permissionPreset":%q}}`, id, title, preset.Load())
+		case testLanguageService + "UpdateConversationAnnotations":
+			preset.Store(readDesktopPreset(t, req, id))
+			_, _ = io.WriteString(w, `{}`)
 		case testLanguageService + "GetAvailableModels":
 			_, _ = fmt.Fprintf(w, `{"response":{"models":{
 				"model-low":{"displayName":"Model (Low)"},
 				"model-high":{"displayName":"Model (High)"},
 				"model-xhigh":{"displayName":"Model (Extra High)","model":%q}
 			}}}`, extraHighModel)
+		case testLanguageService + "GetCascadeTrajectory":
+			_, _ = io.WriteString(w, `{"trajectory":{"steps":[]}}`)
 		case testLanguageService + "SendUserCascadeMessage":
-			assertDesktopPrompt(t, req, id, followup, "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER", extraHighModel)
+			assertDesktopPrompt(t, req, id, followup, extraHighModel)
+			if got := preset.Load().(string); got != "AGENT_PERMISSION_PRESET_TURBO" {
+				t.Errorf("Desktop follow-up preset = %q, want Turbo", got)
+			}
 			sends.Add(1)
 			_, _ = io.WriteString(w, `{}`)
 		default:
@@ -239,6 +264,7 @@ func TestNativeDesktopSessionUpdatesControlsWithoutACP(t *testing.T) {
 		name     string
 		input    protocol.SessionUpdate
 		mode     string
+		preset   string
 		approval protocol.ApprovalPolicy
 		model    string
 		label    string
@@ -246,13 +272,13 @@ func TestNativeDesktopSessionUpdatesControlsWithoutACP(t *testing.T) {
 	}{
 		{name: "combined controls and Hub metadata", input: protocol.SessionUpdate{
 			Title: &name, Archived: &archived, Mode: &review, ApprovalPolicy: &auto, Model: &model, Effort: &high,
-		}, mode: review, approval: ask, model: "model-high", label: "Model (High)", effort: high},
+		}, mode: review, preset: "AGENT_PERMISSION_PRESET_REQUEST_REVIEW", approval: ask, model: "model-high", label: "Model (High)", effort: high},
 		{name: "effort only", input: protocol.SessionUpdate{Effort: &xhigh},
-			mode: review, approval: ask, model: "model-xhigh", label: "Model (Extra High)", effort: xhigh},
+			mode: review, preset: "AGENT_PERMISSION_PRESET_REQUEST_REVIEW", approval: ask, model: "model-xhigh", label: "Model (Extra High)", effort: xhigh},
 		{name: "automatic approval alone", input: protocol.SessionUpdate{ApprovalPolicy: &auto},
-			mode: "turbo", approval: auto, model: "model-xhigh", label: "Model (Extra High)", effort: xhigh},
+			mode: "turbo", preset: "AGENT_PERMISSION_PRESET_TURBO", approval: auto, model: "model-xhigh", label: "Model (Extra High)", effort: xhigh},
 		{name: "ask approval alone", input: protocol.SessionUpdate{ApprovalPolicy: &ask},
-			mode: "default", approval: ask, model: "model-xhigh", label: "Model (Extra High)", effort: xhigh},
+			mode: "default", preset: "AGENT_PERMISSION_PRESET_DEFAULT", approval: ask, model: "model-xhigh", label: "Model (Extra High)", effort: xhigh},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			check := func(got protocol.SessionSummary) {
@@ -268,6 +294,9 @@ func TestNativeDesktopSessionUpdatesControlsWithoutACP(t *testing.T) {
 			updated, ok := result.(protocol.SessionSummary)
 			if err != nil || !ok {
 				t.Fatalf("update Desktop controls: %+v, %v", result, err)
+			}
+			if got := preset.Load().(string); got != tc.preset {
+				t.Fatalf("Desktop stored preset = %q, want %q", got, tc.preset)
 			}
 			check(updated)
 			event, ok := d.pending.pop()
@@ -298,6 +327,76 @@ func TestNativeDesktopSessionUpdatesControlsWithoutACP(t *testing.T) {
 		Data: protocol.JSON(protocol.SessionUpdate{Mode: &unsupportedMode})})
 	if rejected.Error == nil || rejected.Error.Code != protocol.CodeUnsupported {
 		t.Fatalf("unsupported Desktop mode should be rejected by Desktop: %+v", rejected)
+	}
+	assertACPDidNotStart(t, started)
+}
+
+func TestRunningDesktopSessionIncludesAndHandlesPendingInteraction(t *testing.T) {
+	const id = "native-waiting"
+	const permissionID = "desktop:traj-1:3"
+	var handled atomic.Bool
+	client := newDesktopTestClient(t, t.TempDir(), func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case testConversationService + "ListConversations":
+			_, _ = io.WriteString(w, `{"conversations":[]}`)
+		case testConversationService + "GetConversation":
+			_, _ = fmt.Fprintf(w, `{"id":%q,"state":{"runState":"RUN_STATE_RUNNING"}}`, id)
+		case testLanguageService + "GetCascadeTrajectory":
+			var got struct {
+				ID string `json:"cascadeId"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&got); err != nil || got.ID != id {
+				t.Errorf("unexpected Desktop trajectory request: %+v, %v", got, err)
+			}
+			if handled.Load() {
+				_, _ = io.WriteString(w, `{"trajectory":{"trajectoryId":"traj-1","steps":[]}}`)
+			} else {
+				_, _ = io.WriteString(w, `{"trajectory":{"trajectoryId":"traj-1","steps":[{"stepIndex":3,"status":"CORTEX_STEP_STATUS_WAITING","requestedInteraction":{"permission":{"actionDescription":"Read file","resource":{"action":"read","target":"notes.txt"}}}}]}}`)
+			}
+		case testLanguageService + "HandleCascadeUserInteraction":
+			var got struct {
+				ID          string `json:"cascadeId"`
+				Interaction struct {
+					TrajectoryID string `json:"trajectoryId"`
+					StepIndex    int64  `json:"stepIndex"`
+					Permission   struct {
+						Allow bool
+						Scope string
+					}
+				}
+			}
+			if err := json.NewDecoder(req.Body).Decode(&got); err != nil || got.ID != id ||
+				got.Interaction.TrajectoryID != "traj-1" || got.Interaction.StepIndex != 3 ||
+				!got.Interaction.Permission.Allow || got.Interaction.Permission.Scope != "PERMISSION_SCOPE_ONCE" {
+				t.Errorf("unexpected Desktop permission response: %+v, %v", got, err)
+			}
+			handled.Store(true)
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			t.Errorf("unexpected Desktop request: %s", req.URL.Path)
+			http.NotFound(w, req)
+		}
+	})
+	manager, started := newRoutingACPManager(t)
+	d := &daemon{desktop: client, acp: manager, pending: newEventQueue(io.Discard)}
+	watch := protocol.Envelope{Method: protocol.MethodSessionsGet, SessionID: id}
+	result, err := d.sessionCommand(t.Context(), watch)
+	detail, ok := result.(protocol.SessionDetail)
+	if err != nil || !ok || detail.Session.Status != protocol.StatusRunning || len(detail.History) != 1 {
+		t.Fatalf("running Desktop session without pending interaction: %+v, %v", result, err)
+	}
+	if event := detail.History[0]; event.Type != protocol.EventPermissionRequest || event.Engine != protocol.EngineDesktop ||
+		event.SessionID != id || event.PermissionID != permissionID {
+		t.Fatalf("unexpected pending Desktop interaction: %+v", event)
+	}
+	response := protocol.PermissionRespond{PermissionID: permissionID, Decision: protocol.DecisionAllowOnce}
+	if _, err := d.sessionCommand(t.Context(), protocol.Envelope{Method: protocol.MethodPermissionRespond,
+		SessionID: id, Data: protocol.JSON(response)}); err != nil || !handled.Load() {
+		t.Fatalf("Desktop permission response not forwarded: %v", err)
+	}
+	result, err = d.sessionCommand(t.Context(), watch)
+	if detail, ok := result.(protocol.SessionDetail); err != nil || !ok || len(detail.History) != 0 {
+		t.Fatalf("answered Desktop interaction remained pending: %+v, %v", result, err)
 	}
 	assertACPDidNotStart(t, started)
 }
@@ -377,7 +476,7 @@ func TestGetSessionUsesCachedLiveACPWithDesktopHistory(t *testing.T) {
 	}
 	d := &daemon{acp: manager, desktop: desktop.New(home)}
 	current := unifiedSession{desktop: native, acp: local}
-	detail, err := d.getSession(ctx, current, 10, false)
+	detail, err := d.getSession(ctx, current, 10, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +487,7 @@ func TestGetSessionUsesCachedLiveACPWithDesktopHistory(t *testing.T) {
 	if err := os.Remove(transcript); err != nil {
 		t.Fatal(err)
 	}
-	detail, err = d.getSession(ctx, current, 10, false)
+	detail, err = d.getSession(ctx, current, 10, false, nil)
 	if err != nil || countUserPrompt(detail.History, historyFixtureReplay) != 1 {
 		t.Fatalf("getSession did not load ACP replay without a Desktop transcript: %+v, %v", detail.History, err)
 	}

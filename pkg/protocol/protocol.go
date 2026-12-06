@@ -388,13 +388,16 @@ type SessionSend struct {
 }
 
 type SessionGet struct {
-	HistoryLimit int `json:"historyLimit,omitempty"`
+	HistoryLimit int  `json:"historyLimit,omitempty"`
+	BeforeIndex  *int `json:"beforeIndex,omitempty"`
 }
 
 type SessionDetail struct {
 	Session          SessionSummary  `json:"session"`
 	History          []TimelineEvent `json:"history"`
 	HistoryTruncated bool            `json:"historyTruncated,omitempty"`
+	HasMoreHistory   bool            `json:"hasMoreHistory,omitempty"`
+	NextBeforeIndex  *int            `json:"nextBeforeIndex,omitempty"`
 }
 
 type SessionsList struct {
@@ -419,8 +422,17 @@ type ApprovalPolicySet struct {
 }
 
 type PermissionRespond struct {
-	PermissionID string `json:"permissionId"`
-	Decision     string `json:"decision"`
+	PermissionID string              `json:"permissionId"`
+	Decision     string              `json:"decision"`
+	Answers      []AskQuestionAnswer `json:"answers,omitempty"`
+	Reason       string              `json:"reason,omitempty"`
+}
+
+type AskQuestionAnswer struct {
+	Question          string   `json:"question,omitempty"`
+	SelectedOptionIDs []string `json:"selectedOptionIds,omitempty"`
+	WriteInResponse   string   `json:"writeInResponse,omitempty"`
+	Skipped           bool     `json:"skipped,omitempty"`
 }
 
 type PairCreateRequest struct {

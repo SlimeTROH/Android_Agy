@@ -19,10 +19,11 @@ import (
 )
 
 type attachmentDownloader struct {
-	origin   string
-	host     identity
-	stateDir string
-	client   *http.Client
+	origin      string
+	host        identity
+	stateDir    string
+	desktopHome string
+	client      *http.Client
 }
 
 func newAttachmentDownloader(origin string, host identity, stateDir string) *attachmentDownloader {
@@ -88,12 +89,51 @@ func (d *attachmentDownloader) save(ctx context.Context, summary protocol.Sessio
 
 func (d *attachmentDownloader) directory(summary protocol.SessionSummary) (*os.Root, error) {
 	name := sessionDirectoryName(summary.ID)
+	if summary.Engine == protocol.EngineDesktop && summary.CWD == "" && name == summary.ID {
+		if root, err := d.desktopUploadDirectory(name); err == nil {
+			return root, nil
+		}
+	}
 	if filepath.IsAbs(summary.CWD) {
 		if root, err := openUploadDirectory(summary.CWD, ".androidagy-uploads", name); err == nil {
 			return root, nil
 		}
 	}
 	return openUploadDirectory(d.stateDir, "uploads", name)
+}
+
+func (d *attachmentDownloader) desktopUploadDirectory(session string) (*os.Root, error) {
+	home := d.desktopHome
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	absolute, err := filepath.Abs(home)
+	if err != nil {
+		return nil, err
+	}
+	profile, err := os.OpenRoot(absolute)
+	if err != nil {
+		return nil, err
+	}
+	defer profile.Close()
+	conversation, err := openFileDirectory(profile, filepath.Join(".gemini", "antigravity", "brain", session))
+	if err != nil {
+		return nil, err
+	}
+	defer conversation.Close()
+	uploads, err := makeUploadDirectory(conversation, ".user_uploaded")
+	if err != nil {
+		return nil, err
+	}
+	if err := checkUploadDirectoryWritable(uploads); err != nil {
+		_ = uploads.Close()
+		return nil, err
+	}
+	return uploads, nil
 }
 
 func openUploadDirectory(base, branch, session string) (*os.Root, error) {

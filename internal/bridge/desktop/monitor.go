@@ -7,19 +7,26 @@ import (
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
 
-const monitorInterval = 250 * time.Millisecond
+const (
+	monitorInterval         = 250 * time.Millisecond
+	interactionPollInterval = 500 * time.Millisecond
+)
 
 type watchedSession struct {
-	path         string
-	runState     string
-	stateTime    time.Time
-	tail         transcriptTail
-	lastErr      string
-	timing       turnObservation
-	usageSeen    bool
-	draining     bool
-	hasStepIndex bool
-	maxStepIndex int64
+	path                string
+	runState            string
+	stateTime           time.Time
+	tail                transcriptTail
+	lastErr             string
+	timing              turnObservation
+	usageSeen           bool
+	draining            bool
+	hasStepIndex        bool
+	maxStepIndex        int64
+	terminalOutcome     string
+	runStartedAt        time.Time
+	lastInteractionPoll time.Time
+	interactionIDs      map[string]struct{}
 }
 
 type monitor struct {
@@ -79,6 +86,9 @@ func (m *monitor) poll(ctx context.Context) {
 			watched = &watchedSession{path: path}
 			if !m.ready {
 				watched.runState = item.State.RunState
+				if watched.runState == "RUN_STATE_RUNNING" {
+					watched.runStartedAt = item.State.UpdateTime
+				}
 				m.reportError(item.ID, watched, watched.tail.seekExisting(path))
 			}
 		}
@@ -86,6 +96,7 @@ func (m *monitor) poll(ctx context.Context) {
 		watched.stateTime = item.State.UpdateTime
 		if m.drain(item.ID, item.State.RunState == "RUN_STATE_RUNNING", watched) {
 			watched.runState = item.State.RunState
+			m.clearInteractions(item.ID, watched)
 			continue
 		}
 		if item.State.RunState == "RUN_STATE_RUNNING" && item.State.RunState != watched.runState {
@@ -95,9 +106,60 @@ func (m *monitor) poll(ctx context.Context) {
 		if item.State.RunState != watched.runState {
 			m.changeState(ctx, item, watched)
 		}
+		if item.State.RunState == "RUN_STATE_RUNNING" {
+			m.pollInteractions(ctx, item.ID, watched)
+		} else {
+			m.clearInteractions(item.ID, watched)
+			m.client.takeRunCancellation(item.ID, time.Time{})
+		}
+	}
+	for id, watched := range m.watching {
+		if current[id] == nil {
+			m.clearInteractions(id, watched)
+			m.client.takeRunCancellation(id, time.Time{})
+		}
 	}
 	m.watching = current
 	m.ready = true
+}
+
+func (m *monitor) pollInteractions(ctx context.Context, id string, watched *watchedSession) {
+	now := time.Now()
+	if now.Sub(watched.lastInteractionPoll) < interactionPollInterval {
+		return
+	}
+	watched.lastInteractionPoll = now
+	read, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	events, err := m.client.PendingInteractions(read, id)
+	if err != nil {
+		// A failed snapshot does not show that any of the pending prompts were answered.
+		return
+	}
+	current := make(map[string]struct{}, len(events))
+	for _, event := range events {
+		current[event.PermissionID] = struct{}{}
+	}
+	for permissionID := range watched.interactionIDs {
+		if _, waiting := current[permissionID]; !waiting {
+			m.emit(m.client.interactionResolution(id, permissionID))
+		}
+	}
+	for _, event := range events {
+		if _, observed := watched.interactionIDs[event.PermissionID]; !observed {
+			m.emit(event)
+		}
+	}
+	watched.interactionIDs = current
+}
+
+func (m *monitor) clearInteractions(id string, watched *watchedSession) {
+	for permissionID := range watched.interactionIDs {
+		m.emit(m.client.interactionResolution(id, permissionID))
+	}
+	watched.interactionIDs = nil
+	watched.lastInteractionPoll = time.Time{}
+	m.client.pendingInteractions.Delete(id)
 }
 
 func (m *monitor) drain(id string, desktopRunning bool, watched *watchedSession) bool {
@@ -116,17 +178,28 @@ func (m *monitor) drain(id string, desktopRunning bool, watched *watchedSession)
 }
 
 func (m *monitor) changeState(ctx context.Context, item conversation, watched *watchedSession) {
+	finished := watched.runState == "RUN_STATE_RUNNING" && item.State.RunState == "RUN_STATE_IDLE"
+	data := map[string]string{"previousRunState": watched.runState, "runState": item.State.RunState}
+	status := item.summary().Status
+	if finished {
+		if m.client.takeRunCancellation(item.ID, watched.runStartedAt) || watched.terminalOutcome == "cancelled" {
+			data["stopReason"] = "cancelled"
+		} else if watched.terminalOutcome == "error" {
+			status = protocol.StatusError
+		}
+	}
 	event := protocol.TimelineEvent{
 		Type: protocol.EventStatusChange, SessionID: item.ID, Engine: protocol.EngineDesktop,
-		Timestamp: item.State.UpdateTime, Status: item.summary().Status,
-		Data: protocol.JSON(map[string]string{"previousRunState": watched.runState, "runState": item.State.RunState}),
+		Timestamp: item.State.UpdateTime, Status: status, Data: protocol.JSON(data),
 	}
 	m.emit(event)
 	if item.State.RunState == "RUN_STATE_RUNNING" {
 		watched.timing = turnObservation{started: time.Now()}
+		watched.runStartedAt = item.State.UpdateTime
 		watched.usageSeen = false
+		watched.terminalOutcome = ""
 	}
-	if watched.runState == "RUN_STATE_RUNNING" && item.State.RunState == "RUN_STATE_IDLE" {
+	if finished {
 		event.Type = protocol.EventDone
 		var snapshot *protocol.SessionUsage
 		if watched.usageSeen {
@@ -144,6 +217,8 @@ func (m *monitor) changeState(ctx context.Context, item conversation, watched *w
 		}
 		watched.timing = turnObservation{}
 		watched.usageSeen = false
+		watched.terminalOutcome = ""
+		watched.runStartedAt = time.Time{}
 	}
 	watched.runState = item.State.RunState
 }
@@ -170,8 +245,25 @@ func (m *monitor) read(ctx context.Context, id string, watched *watchedSession) 
 		if step.Type == "USER_INPUT" && !watched.timing.started.IsZero() {
 			watched.timing.index = step.Index
 		}
-		if step.Type == "USER_INPUT" {
+		switch step.Type {
+		case "USER_INPUT":
 			watched.usageSeen = false
+			watched.terminalOutcome = ""
+			if watched.runState == "RUN_STATE_RUNNING" && !step.CreatedAt.IsZero() &&
+				(watched.runStartedAt.IsZero() || step.CreatedAt.Before(watched.runStartedAt)) {
+				watched.runStartedAt = step.CreatedAt
+			}
+		case "ERROR_MESSAGE":
+			watched.terminalOutcome = "error"
+		case "PLANNER_RESPONSE":
+			switch step.Status {
+			case "CANCELED", "CANCELLED":
+				watched.terminalOutcome = "cancelled"
+			case "ERROR":
+				watched.terminalOutcome = "error"
+			case "DONE":
+				watched.terminalOutcome = ""
+			}
 		}
 		for _, event := range step.events(id) {
 			if event.Usage != nil {

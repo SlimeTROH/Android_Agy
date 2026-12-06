@@ -1,11 +1,11 @@
 package com.androidagy.app.ui
 
 import android.net.Uri
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -152,7 +152,7 @@ fun AgyNavigation(
     val hostStatus = active?.info?.let { HostStatus(it, active.engines) }
     val online = active?.socketState == SocketState.CONNECTED && active.info?.online == true
 
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         if (!ready) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         } else NavHost(navController = nav, startDestination = DASHBOARD) {
@@ -373,6 +373,7 @@ fun AgyNavigation(
                 val hostId = requireNotNull(sessionEntry.arguments?.getString("hostId"))
                 val sessionId = requireNotNull(sessionEntry.arguments?.getString("sessionId"))
                 val key = sessionKey(hostId, sessionId)
+                val olderKey = "$key/older"
                 val host = state.hostStates[hostId]
                 val session = host?.sessions?.get(sessionId)
                 val connected = host?.socketState == SocketState.CONNECTED && host.info?.online == true
@@ -407,16 +408,32 @@ fun AgyNavigation(
                     connected = connected,
                     busy = actions[key] == true,
                     loadingConfiguration = loadingSession && session?.summary?.availableModes == null,
-                    error = errors[key] ?: host?.error,
+                    loadingHistory = loadingSession || session?.loadingHistory == true ||
+                        (connected && (session?.historyVersion ?: 0L) == 0L),
+                    historyVersion = session?.historyVersion ?: 0L,
+                    historyTruncated = session?.historyTruncated == true,
+                    hasMoreHistory = session?.hasMoreHistory == true,
+                    loadingOlderHistory = session?.loadingOlderHistory == true,
+                    onLoadOlderHistory = {
+                        var loaded = false
+                        attempt(olderKey, "读取更早记录失败") { loaded = repository.loadOlderHistory(hostId, sessionId) }
+                        loaded
+                    },
+                    error = errors[key] ?: errors[olderKey] ?: host?.error,
                     onBack = { nav.popBackStack() },
-                    onRetry = { operation(key, "读取会话失败") { repository.loadSession(hostId, sessionId) } },
+                    onRetry = {
+                        errors.remove(olderKey)
+                        operation(key, "读取会话失败") { repository.loadSession(hostId, sessionId) }
+                    },
                     uploadAttachment = { source, progress -> repository.uploadAttachment(hostId, source, progress) },
                     onSend = { text, attachments ->
                         attempt(key, "发送消息失败") { repository.sendPrompt(hostId, sessionId, text, attachments) }
                     },
                     onCancel = { operation(key, "停止任务失败") { repository.cancelSession(hostId, sessionId) } },
-                    onPermissionDecision = { id, decision ->
-                        operation(key, "提交审批失败") { repository.respondPermission(hostId, sessionId, id, decision) }
+                    onPermissionDecision = { id, decision, answers, reason ->
+                        operation(key, "提交工具回复失败") {
+                            repository.respondPermission(hostId, sessionId, id, decision, answers, reason)
+                        }
                     },
                     loadModels = { repository.listModels(hostId) },
                     loadDesktopQuota = { repository.desktopQuota(hostId) },
@@ -430,6 +447,20 @@ fun AgyNavigation(
                 )
             }
         }
+        val viewingSession = entry?.takeIf { it.destination.route == SESSION }
+        TopAlertBanner(
+            repository = repository,
+            activeHostId = viewingSession?.arguments?.getString("hostId"),
+            activeSessionId = viewingSession?.arguments?.getString("sessionId"),
+            contentReady = ready,
+            onOpenSession = { hostId, sessionId ->
+                operation(sessionKey(hostId, sessionId), "打开会话失败") {
+                    repository.selectHost(hostId)
+                    openSession(hostId, sessionId)
+                }
+            },
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
     }
 }
 

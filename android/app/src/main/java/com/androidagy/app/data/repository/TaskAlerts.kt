@@ -1,0 +1,60 @@
+package com.androidagy.app.data.repository
+
+import com.androidagy.app.data.protocol.TimelineEvent
+import com.androidagy.app.data.protocol.Wire
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+
+internal enum class TaskAlertKind(val title: String) {
+    APPROVAL("需要审批"),
+    CHOICE("需要你做出选择"),
+    COMPLETION("任务已完成"),
+}
+
+internal data class AlertSession(val hostId: String, val sessionId: String)
+
+internal data class PendingAlertKey(val session: AlertSession, val permissionId: String)
+
+internal fun PendingApproval.alertKey(): PendingAlertKey? =
+    event.permissionId?.takeIf(String::isNotBlank)?.let { PendingAlertKey(AlertSession(hostId, event.sessionId), it) }
+
+internal fun TimelineEvent.alertKind(): TaskAlertKind? = when {
+    isFailedOrCancelled() -> null
+    type == Wire.PERMISSION_REQUEST -> if (alertData("interactionKind") == "ask_question") {
+        TaskAlertKind.CHOICE
+    } else {
+        TaskAlertKind.APPROVAL
+    }
+    type == Wire.DONE || desktopFinished() -> TaskAlertKind.COMPLETION
+    else -> null
+}
+
+private fun TimelineEvent.alertData(key: String): String? =
+    ((data as? JsonObject)?.get(key) as? JsonPrimitive)?.contentOrNull
+
+private val unsuccessful = setOf(Wire.FAILED, "failed", "cancelled", "canceled")
+
+private fun TimelineEvent.isFailedOrCancelled(): Boolean =
+    type == Wire.ERROR || status?.lowercase() in unsuccessful || alertData("stopReason")?.lowercase() in unsuccessful
+
+private fun TimelineEvent.desktopFinished(): Boolean =
+    engine == Wire.DESKTOP && type == Wire.STATUS_CHANGE && status == Wire.IDLE &&
+        alertData("previousRunState") == "RUN_STATE_RUNNING"
+
+internal class CompletionAlerts {
+    private val completedAt = mutableMapOf<AlertSession, Long>()
+    private val interrupted = mutableSetOf<AlertSession>()
+
+    fun accept(update: HostEvent, nowMillis: Long): Boolean {
+        val event = update.event
+        val session = AlertSession(update.hostId, event.sessionId)
+        if (event.type == Wire.STATUS_CHANGE && event.status == Wire.RUNNING) interrupted.remove(session)
+        if (event.isFailedOrCancelled()) interrupted.add(session)
+        if (session in interrupted || event.alertKind() != TaskAlertKind.COMPLETION) return false
+        completedAt.entries.removeAll { (_, time) -> nowMillis - time >= 5_000L }
+        if (session in completedAt) return false
+        completedAt[session] = nowMillis
+        return true
+    }
+}

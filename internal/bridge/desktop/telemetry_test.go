@@ -154,6 +154,10 @@ func TestDesktopMonitorPublishesMeasuredTurnTiming(t *testing.T) {
 	client := New(t.TempDir())
 	var running atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == languageService+"GetCascadeTrajectory" {
+			fmt.Fprint(w, `{"trajectory":{"trajectoryId":"observed","steps":[]}}`)
+			return
+		}
 		if r.URL.Path != conversationService+"ListConversations" {
 			http.NotFound(w, r)
 			return

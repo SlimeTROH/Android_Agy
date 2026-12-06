@@ -56,7 +56,10 @@ type Client struct {
 	projectsChecked time.Time
 	projectsErr     error
 
-	telemetry telemetryCache
+	telemetry           telemetryCache
+	pendingInteractions sync.Map
+	cancelMu            sync.Mutex
+	cancelledRuns       map[string]time.Time
 }
 
 // New uses the specified home directory, or the current user's home when empty.
@@ -93,10 +96,18 @@ type conversation struct {
 }
 
 func (c conversation) summary() protocol.SessionSummary {
-	var title string
+	var title, preset string
 	var archived bool
 	_ = json.Unmarshal(c.Annotations["title"], &title)
 	_ = json.Unmarshal(c.Annotations["archived"], &archived)
+	_ = json.Unmarshal(c.Annotations["permissionPreset"], &preset)
+	var mode string
+	for _, entry := range permissionPresets {
+		if entry.preset == preset {
+			mode = entry.mode
+			break
+		}
+	}
 	status := protocol.StatusIdle
 	if c.State.RunState == "RUN_STATE_RUNNING" {
 		status = protocol.StatusRunning
@@ -108,7 +119,7 @@ func (c conversation) summary() protocol.SessionSummary {
 	return protocol.SessionSummary{
 		ID: c.ID, Engine: protocol.EngineDesktop, Title: title,
 		ProjectID: projectID, Archived: archived, Status: status,
-		CreatedAt: c.Metadata.CreateTime, UpdatedAt: c.State.UpdateTime, AvailableModes: AvailableModes(),
+		CreatedAt: c.Metadata.CreateTime, UpdatedAt: c.State.UpdateTime, Mode: mode, AvailableModes: AvailableModes(),
 	}
 }
 
@@ -300,51 +311,63 @@ func (c *Client) Send(ctx context.Context, id, text string) error {
 
 // SendWithAttachments delivers saved paths and bounded inline images to Desktop.
 func (c *Client) SendWithAttachments(ctx context.Context, id, text string, attachments []protocol.AttachmentRef) error {
-	return c.SendWithAttachmentsAndMode(ctx, id, text, attachments, "")
+	return c.SendWithAttachmentsAndModel(ctx, id, text, attachments, "")
 }
 
-// AvailableModes lists Desktop's supported per-turn execution choices.
+var permissionPresets = [...]struct{ mode, preset string }{
+	{"request-review", "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"},
+	{"default", "AGENT_PERMISSION_PRESET_DEFAULT"},
+	{"auto", "AGENT_PERMISSION_PRESET_AUTO"},
+	{"turbo", "AGENT_PERMISSION_PRESET_TURBO"},
+}
+
+// AvailableModes lists Desktop's per-conversation execution choices.
 func AvailableModes() []string {
-	return []string{"request-review", "default", "auto", "turbo"}
+	modes := make([]string, 0, len(permissionPresets))
+	for _, entry := range permissionPresets {
+		modes = append(modes, entry.mode)
+	}
+	return modes
 }
 
 // SupportsMode reports whether Desktop can handle the requested execution mode.
 func SupportsMode(mode string) bool {
-	_, supported := autoExecutionPolicy(mode)
-	return supported
+	return mode == "" || permissionPreset(mode) != ""
 }
 
-func autoExecutionPolicy(mode string) (string, bool) {
-	switch mode {
-	case "", "default":
-		return "", true
-	case "request-review":
-		return "CASCADE_COMMANDS_AUTO_EXECUTION_OFF", true
-	case "auto":
-		return "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO", true
-	case "turbo":
-		return "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER", true
-	default:
-		return "", false
+func permissionPreset(mode string) string {
+	for _, entry := range permissionPresets {
+		if entry.mode == mode {
+			return entry.preset
+		}
 	}
+	return ""
 }
 
-// SendWithAttachmentsAndMode delivers a message with the selected Desktop execution policy.
-func (c *Client) SendWithAttachmentsAndMode(ctx context.Context, id, text string, attachments []protocol.AttachmentRef, mode string) error {
-	return c.SendWithAttachmentsAndOptions(ctx, id, text, attachments, mode, "")
+// SetPermissionPreset merges the execution preset into the Desktop conversation.
+func (c *Client) SetPermissionPreset(ctx context.Context, id, mode string) error {
+	if err := validateID(id); err != nil {
+		return err
+	}
+	preset := permissionPreset(mode)
+	if preset == "" {
+		return fmt.Errorf("%w: unknown Desktop mode %q", ErrInvalidInput, mode)
+	}
+	request := struct {
+		ID               string            `json:"cascadeId"`
+		Annotations      map[string]string `json:"annotations"`
+		MergeAnnotations bool              `json:"mergeAnnotations"`
+	}{id, map[string]string{"permissionPreset": preset}, true}
+	return c.rpc(ctx, languageService, "UpdateConversationAnnotations", request, nil, false)
 }
 
-// SendWithAttachmentsAndOptions applies Bridge overrides for the next Desktop turn.
-func (c *Client) SendWithAttachmentsAndOptions(ctx context.Context, id, text string, attachments []protocol.AttachmentRef, mode, modelID string) error {
+// SendWithAttachmentsAndModel selects a model for the Desktop turn when available.
+func (c *Client) SendWithAttachmentsAndModel(ctx context.Context, id, text string, attachments []protocol.AttachmentRef, modelID string) error {
 	if err := validateID(id); err != nil {
 		return err
 	}
 	if strings.TrimSpace(text) == "" && len(attachments) == 0 {
 		return fmt.Errorf("%w: message text or an attachment is required", ErrInvalidInput)
-	}
-	policy, supported := autoExecutionPolicy(mode)
-	if !supported {
-		return fmt.Errorf("%w: unknown Desktop mode %q", ErrInvalidInput, mode)
 	}
 	type item struct {
 		Text string `json:"text"`
@@ -354,19 +377,11 @@ func (c *Client) SendWithAttachmentsAndOptions(ctx context.Context, id, text str
 		InlineData  []byte `json:"inlineData"`
 		DisplayName string `json:"displayName"`
 	}
-	type toolConfig struct {
-		RunCommand struct {
-			AutoCommandConfig struct {
-				AutoExecutionPolicy string `json:"autoExecutionPolicy"`
-			} `json:"autoCommandConfig"`
-		} `json:"runCommand"`
-	}
 	type requestedModel struct {
 		Model json.RawMessage `json:"model"`
 	}
 	type cascadeConfig struct {
 		PlannerConfig struct {
-			ToolConfig     *toolConfig     `json:"toolConfig,omitempty"`
 			RequestedModel *requestedModel `json:"requestedModel,omitempty"`
 		} `json:"plannerConfig"`
 	}
@@ -392,22 +407,16 @@ func (c *Client) SendWithAttachmentsAndOptions(ctx context.Context, id, text str
 	nativeModel := bytes.TrimSpace(c.describeModel(ctx, modelID).Model)
 	hasNativeModel := len(nativeModel) != 0 && ((nativeModel[0] == '"' && len(nativeModel) > 2) ||
 		nativeModel[0] >= '0' && nativeModel[0] <= '9' || nativeModel[0] == '-')
-	if policy != "" || hasNativeModel {
+	if hasNativeModel {
 		config = new(cascadeConfig)
-		if policy != "" {
-			config.PlannerConfig.ToolConfig = new(toolConfig)
-			config.PlannerConfig.ToolConfig.RunCommand.AutoCommandConfig.AutoExecutionPolicy = policy
-		}
-		if hasNativeModel {
-			config.PlannerConfig.RequestedModel = &requestedModel{Model: nativeModel}
-		}
+		config.PlannerConfig.RequestedModel = &requestedModel{Model: nativeModel}
 	}
 	request := struct {
 		ID     string         `json:"cascadeId"`
 		Items  []item         `json:"items"`
 		Media  []mediaItem    `json:"media,omitempty"`
 		Config *cascadeConfig `json:"cascadeConfig,omitempty"`
-	}{id, []item{{Text: engineprompt.WithAttachments(text, nonInline)}}, media, config}
+	}{id, []item{{Text: engineprompt.WithDesktopFileAttachments(text, nonInline)}}, media, config}
 	return c.rpc(ctx, languageService, "SendUserCascadeMessage", request, nil, false)
 }
 
@@ -418,7 +427,25 @@ func (c *Client) Cancel(ctx context.Context, id string) error {
 	request := struct {
 		ID string `json:"cascadeId"`
 	}{id}
-	return c.rpc(ctx, languageService, "CancelCascadeInvocation", request, nil, false)
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	requestedAt := time.Now()
+	if err := c.rpc(ctx, languageService, "CancelCascadeInvocation", request, nil, false); err != nil {
+		return err
+	}
+	if c.cancelledRuns == nil {
+		c.cancelledRuns = make(map[string]time.Time)
+	}
+	c.cancelledRuns[id] = requestedAt
+	return nil
+}
+
+func (c *Client) takeRunCancellation(id string, startedAt time.Time) bool {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	requestedAt, cancelled := c.cancelledRuns[id]
+	delete(c.cancelledRuns, id)
+	return cancelled && (startedAt.IsZero() || !requestedAt.Before(startedAt))
 }
 
 func (c *Client) hubFor(ctx context.Context) (*hub, error) {
@@ -529,6 +556,16 @@ func (c *Client) request(ctx context.Context, h *hub, service, method string, in
 		return fmt.Errorf("%w: %s: %v", ErrUnavailable, method, err)
 	}
 	defer response.Body.Close()
+	if trajectory, ok := output.(interface{ decode(io.Reader) error }); ok && response.StatusCode >= 200 && response.StatusCode < 300 {
+		// Long Desktop conversations can exceed the ordinary RPC body limit.
+		if err := trajectory.decode(response.Body); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%w: invalid %s response: %v", ErrUnavailable, method, err)
+		}
+		return nil
+	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil || len(data) > maxResponseBytes {
 		return fmt.Errorf("%w: cannot read %s response", ErrUnavailable, method)

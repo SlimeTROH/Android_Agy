@@ -3,7 +3,6 @@ package desktop
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -246,63 +245,6 @@ func (c *Client) transcriptPath(id string) (string, error) {
 	return filepath.Join(c.root, "brain", id, ".system_generated", "logs", "transcript.jsonl"), nil
 }
 
-// History returns the most recent complete events in chronological order.
-func (c *Client) History(id string, limit int) ([]protocol.TimelineEvent, error) {
-	path, err := c.transcriptPath(id)
-	if err != nil {
-		return nil, err
-	}
-	if limit < 0 || limit > 1000 {
-		return nil, fmt.Errorf("%w: history limit must be between 0 and 1000", ErrInvalidInput)
-	}
-	if limit == 0 {
-		return []protocol.TimelineEvent{}, nil
-	}
-	ring := make([]protocol.TimelineEvent, limit)
-	var used, next int
-	var tail transcriptTail
-	c.telemetry.modelsMu.Lock()
-	models := c.telemetry.models
-	c.telemetry.modelsMu.Unlock()
-	loadModels := len(models) == 0
-	err = tail.read(path, nil, func(line []byte) error {
-		events, err := transcriptEvents(id, line)
-		if err != nil {
-			return err
-		}
-		for _, event := range events {
-			if loadModels && event.Model != "" {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				c.describeModel(ctx, event.Model)
-				cancel()
-				c.telemetry.modelsMu.Lock()
-				models = c.telemetry.models
-				c.telemetry.modelsMu.Unlock()
-				loadModels = false
-			}
-			info := models[event.Model]
-			event.ModelName = info.DisplayName
-			if event.Usage != nil {
-				event.Usage.ContextWindow = max(0, info.MaxTokens)
-			}
-			ring[next] = event
-			next = (next + 1) % limit
-			used = min(used+1, limit)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if used < limit {
-		return ring[:used], nil
-	}
-	history := make([]protocol.TimelineEvent, 0, used)
-	history = append(history, ring[next:]...)
-	history = append(history, ring[:next]...)
-	return history, nil
-}
-
 type transcriptTail struct {
 	info       os.FileInfo
 	offset     int64
@@ -436,7 +378,7 @@ func (tail *transcriptTail) read(path string, reset func(), consume func([]byte)
 			tooLong := tail.discarding
 			tail.partial, tail.discarding = nil, false
 			if tooLong {
-				return errors.New("Desktop transcript step exceeds 8 MiB")
+				continue
 			}
 			if err := consume(line); err != nil {
 				return err

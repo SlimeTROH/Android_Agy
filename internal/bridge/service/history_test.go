@@ -1,11 +1,29 @@
 package service
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/androidagy/androidagy/pkg/protocol"
 )
+
+func TestSessionDetailAdjustsCursorForFrameLimit(t *testing.T) {
+	summary := protocol.SessionSummary{ID: "desktop", Title: strings.Repeat("t", protocol.MaxFrameBytes-(64<<10))}
+	history := []protocol.TimelineEvent{
+		{Type: protocol.EventUserMessage, Text: strings.Repeat("y", 80<<10)},
+		{Type: protocol.EventTextDelta, Text: strings.Repeat("x", 80<<10)},
+	}
+	detail := sessionDetail(summary, history, true, 10)
+	if len(detail.History) != 1 || detail.History[0].ErrorCode != protocol.CodePayloadTooLarge ||
+		!detail.HasMoreHistory || !detail.HistoryTruncated || detail.NextBeforeIndex == nil || *detail.NextBeforeIndex != 11 {
+		t.Fatalf("frame-limited page history count=%d, more=%t, truncated=%t, cursor=%v",
+			len(detail.History), detail.HasMoreHistory, detail.HistoryTruncated, detail.NextBeforeIndex)
+	}
+	if length := len(protocol.JSON(detail)); length >= protocol.MaxFrameBytes {
+		t.Fatalf("encoded page still exceeds frame limit: %d", length)
+	}
+}
 
 func TestHistoryKeepsNewestDesktopTurnWhenACPReplayIsUntimed(t *testing.T) {
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)

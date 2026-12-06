@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -90,6 +91,14 @@ func TestMonitorIncrementalUpdatesAndRunStates(t *testing.T) {
 	client := New(t.TempDir())
 	var running atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == languageService+"GetCascadeTrajectory" {
+			fmt.Fprint(w, `{"trajectory":{"trajectoryId":"observed","steps":[]}}`)
+			return
+		}
+		if r.URL.Path != conversationService+"ListConversations" {
+			http.NotFound(w, r)
+			return
+		}
 		state := "RUN_STATE_IDLE"
 		if running.Load() {
 			state = "RUN_STATE_RUNNING"
@@ -144,6 +153,99 @@ func TestMonitorIncrementalUpdatesAndRunStates(t *testing.T) {
 	}
 }
 
+func TestMonitorDesktopInteractionLifecycle(t *testing.T) {
+	const sessionID = "observed"
+	client := New(t.TempDir())
+	var running atomic.Bool
+	var waitingStep atomic.Int64
+	var trajectoryReads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case conversationService + "ListConversations":
+			state := "RUN_STATE_IDLE"
+			if running.Load() {
+				state = "RUN_STATE_RUNNING"
+			}
+			fmt.Fprintf(w, `{"conversations":[%s]}`, desktopConversation(sessionID, state, `{}`))
+		case languageService + "GetCascadeTrajectory":
+			trajectoryReads.Add(1)
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read trajectory request: %v", err)
+				http.Error(w, "invalid request body", http.StatusBadRequest)
+				return
+			}
+			assertBody(t, body, `{"cascadeId":"observed"}`)
+			switch step := waitingStep.Load(); {
+			case step == 0:
+				fmt.Fprint(w, `{"trajectory":{"trajectoryId":"trajectory","steps":[]}}`)
+			case step < 0:
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			default:
+				fmt.Fprintf(w, `{"trajectory":{"trajectoryId":"trajectory","steps":[{"stepIndex":%d,"status":"CORTEX_STEP_STATUS_WAITING","requestedInteraction":{"permission":{"actionDescription":"Open source file","resource":{"action":"read","target":"main.go"}}}}]}}`, step)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	writeHub(t, client, "hub_interactions.json", server.URL, os.Getpid(), time.Now())
+
+	var events []protocol.TimelineEvent
+	watcher := monitor{
+		client:   client,
+		watching: make(map[string]*watchedSession),
+		emit: func(event protocol.TimelineEvent) {
+			if event.Type == protocol.EventPermissionRequest || event.Type == protocol.EventPermissionResponse {
+				events = append(events, event)
+			}
+		},
+	}
+	poll := func() {
+		if watched := watcher.watching[sessionID]; watched != nil {
+			watched.lastInteractionPoll = time.Time{}
+		}
+		watcher.poll(t.Context())
+	}
+	poll()
+	if count := trajectoryReads.Load(); count != 0 {
+		t.Fatalf("idle conversation triggered %d trajectory reads", count)
+	}
+	running.Store(true)
+	waitingStep.Store(7)
+	poll()
+	poll()
+	if count := trajectoryReads.Load(); count != 2 {
+		t.Fatalf("expected two snapshots of the same waiting step, got %d", count)
+	}
+	assertEventTypes(t, events, protocol.EventPermissionRequest)
+
+	waitingStep.Store(-1)
+	poll()
+	assertEventTypes(t, events, protocol.EventPermissionRequest)
+
+	waitingStep.Store(0)
+	poll()
+	assertEventTypes(t, events, protocol.EventPermissionRequest, protocol.EventPermissionResponse)
+
+	waitingStep.Store(8)
+	poll()
+	beforeIdle := trajectoryReads.Load()
+	running.Store(false)
+	poll()
+	poll()
+	if count := trajectoryReads.Load(); count != beforeIdle {
+		t.Fatalf("idle transition triggered additional trajectory reads: %d != %d", count, beforeIdle)
+	}
+	assertEventTypes(t, events, protocol.EventPermissionRequest, protocol.EventPermissionResponse,
+		protocol.EventPermissionRequest, protocol.EventPermissionResponse)
+	for index, permissionID := range []string{"desktop:trajectory:7", "desktop:trajectory:7", "desktop:trajectory:8", "desktop:trajectory:8"} {
+		if event := events[index]; event.PermissionID != permissionID || event.SessionID != sessionID || event.Engine != protocol.EngineDesktop {
+			t.Fatalf("interaction event %d = %+v, want %s on %s", index, event, permissionID, sessionID)
+		}
+	}
+}
+
 func TestMonitorDoesNotReplayStepsAfterTranscriptReplacement(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "transcript.jsonl")
@@ -176,6 +278,14 @@ func TestMonitorAdvancesPastACPTranscriptWithoutDuplicateEvents(t *testing.T) {
 	client := New(t.TempDir())
 	var running atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == languageService+"GetCascadeTrajectory" {
+			fmt.Fprint(w, `{"trajectory":{"trajectoryId":"shared","steps":[]}}`)
+			return
+		}
+		if r.URL.Path != conversationService+"ListConversations" {
+			http.NotFound(w, r)
+			return
+		}
 		state := "RUN_STATE_IDLE"
 		if running.Load() {
 			state = "RUN_STATE_RUNNING"
